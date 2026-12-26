@@ -113,6 +113,7 @@ const ALIVE_MS = 15_000; // for so long after it said so
 const CLAIM_MS = 90_000; // a claim this old: its send never ended, so another process takes it over
 const SWITCH_MS = 3 * 60_000; // a switch claimed this long ago has ended, whatever became of it
 const ASK_AGAIN_MS = 20_000; // a chat that was at work although hc said that it rests is asked again after this long
+const WAKE_LATE_MS = 10 * 60_000; // a wake that is still held up by then is said to the coordinator
 const HOLD_MS = 2 * 60_000; // so long posts let a switch go first once its agent rests: a chat that refuses for ever must not keep them
 const SEND_MS = 70_000; // hc waits up to 60 s for a draft the person is writing
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
@@ -1931,7 +1932,7 @@ export function createServer({
 
   /** Saves who has to be woken after this post; runHandOver does it. */
   function oweWakes(id, wakes, { seq, from }) {
-    if (wakes.length) updateRun(appHome, id, (run) => { run.wakes = [...run.wakes ?? [], ...wakes.map((w) => ({ ...w, post: seq, by: from }))]; });
+    if (wakes.length) updateRun(appHome, id, (run) => { run.wakes = [...run.wakes ?? [], ...wakes.map((w) => ({ ...w, post: seq, by: from, at: now() }))]; });
   }
 
   const modelOf = (m) => ({ provider: m.provider, model: m.model ?? 'default' });
@@ -2293,7 +2294,7 @@ export function createServer({
     });
     for (const w of mine) {
       let r = {};
-      try { r = await carryWake(id, w, { me, terminals }); } finally {
+      try { r = await carryWake(id, w, { me, terminals }); } catch (e) { questLog.log('status', { swarmId: id, why: 'wake', error: e.message }); } finally {
         const said = r.say && (r.over || r.reason !== w.told) ? tellOfWake(id, r.lead, r.say) : null; // before the entry goes: cut off in between, it is said twice and never not at all
         updateRun(appHome, id, (run) => {
           const is = run.wakes?.find((x) => key(x) === key(w));
@@ -2323,7 +2324,7 @@ export function createServer({
     const lead = quest.coordinator ?? 'coordinator';
     const byHand = (name = `<a ${w.lane}>`) => `Go on by hand: swarm_add with name: "${name}", step: "${w.step}", lane: "${w.lane}".`;
     const nobody = (why) => ({ over: true, lead, say: `Nobody is woken for step ${w.step} after #${w.post}: ${why.replace(/\.$/, '')}.` });
-    if (w.why) return nobody(w.why);
+    if (w.why) return nobody(w.byHand ? `${w.why}. ${byHand(sq.openLane(lists, w.step) === w.lane ? lastIn(id, t, w.lane) : undefined)}` : w.why);
     if (quest.stopped) return nobody(`the side quest has stopped: ${quest.stopped.why}`);
     if (stageOf(plan) !== 'forge') return nobody('the building is over');
     const { members } = readMembers(appHome, id);
@@ -2337,20 +2338,23 @@ export function createServer({
     if (lane.state === 'starting') return { soon: true }; // by hand, or by a process that died: then the place is given back
 
     const name = w.agent ?? lastIn(id, t, w.lane);
+    if (!name) return { over: true }; // the first of that lane is the coordinator's to start
     if (name) resolveRecordTerminal(id, readMembers(appHome, id), name, terminals); // saves where its chat is now
     const rec = readMembers(appHome, id).members[name];
     const all = liveMapFrom(terminals);
     // Terminal numbers are reused: another chat there would get this agent's brief.
     const there = chatIdentity({ terminal: rec?.terminal, live: all });
     const live = namesAnother(rec, { ...there, chatId: there.chatId ?? all[rec?.terminal]?.labels?.['herdr-chat.chat'] }) ? null : all[rec?.terminal];
-    if (!rec || rec.status === 'killed' || !isLiveTerm(live) || rec.step !== w.step || rec.lane !== w.lane) return { over: true, lead, say: `${name ? `@${name}` : `The ${w.lane}`} cannot be woken for step ${w.step}: ${!name ? 'nobody was it yet' : rec && rec.status !== 'killed' && isLiveTerm(live) ? 'it has another step now' : 'its chat is gone'}. ${byHand(name)}` };
+    if (!rec || rec.status === 'killed' || !isLiveTerm(live) || rec.step !== w.step || rec.lane !== w.lane) return { over: true, lead, say: `@${name} cannot be woken for step ${w.step}: ${rec && rec.status !== 'killed' && isLiveTerm(live) ? 'it has another step now' : 'its chat is gone'}. ${byHand(name)}` };
     const waits = (reason, why, more = {}) => ({ lead, reason, say: `@${name} waits to be woken for step ${w.step}: ${why.replace(/\.$/, '')}. It is woken by itself after that.`, ...more });
     const { pause } = readRun(appHome, id);
     if (sq.pausedBy(pause, quest.id)) return waits('pause', pauseWords(pause, quest.id));
-    if (name === me || ['working', 'starting', 'blocked'].includes(live.status)) return { soon: true };
+    if (live.status === 'blocked') return waits('dialog', 'a dialog is open in its terminal');
+    const late = now() - w.at > WAKE_LATE_MS; // said once, so that a wake that never comes hides nothing
+    if (name === me || ['working', 'starting'].includes(live.status)) return { soon: true, ...(late ? waits('work', 'it is still at work') : {}) };
     if (w.lane !== 'builder') {
       let left;
-      try { left = await notMerged(lists, lists.files.filter((f) => f.tasks.includes(w.step))); } catch { return {}; } // git did not answer
+      try { left = await notMerged(lists, lists.files.filter((f) => f.tasks.includes(w.step))); } catch { return late ? waits('git', 'git does not answer, so nobody knows whether the fix is merged') : {}; }
       if (left) return waits('merge', `${left}. Merge its builder's branch`, { say: `${left}: merge the builder's branch of step ${w.step}, and @${name} is woken by itself. ${byHand(name)}` });
     }
     const { provider, model } = owedSwitch(id, name, rec.choice) ?? rec;
@@ -5242,7 +5246,8 @@ export function createServer({
     if (step.do === 'recheck') return sq.nextStep(lists, { ...facts, changed: await changedNow(id, lists) }); // git is only asked when it matters
     const waits = step.do === 'start' && step.lane !== 'builder' && await notMerged(lists, lists.files.filter((f) => f.tasks.includes(step.task)));
     const text = waits ? `${waits}: merge its builder's branch first. ${step.text}` : step.text;
-    const owed = step.do === 'start' && owedWake(id, lists, step);
+    const found = step.do === 'start' && owedWake(id, lists, step);
+    const owed = found && (!found.told || found.told === 'merge') ? found : null; // else it has heard that it does not come
     return { ...step, text: owed ? `${text} ${owed.name ? `@${owed.name}` : 'Who had that lane'} is woken for this by itself${waits ? ' once it is merged' : ''}, so start nobody unless you heard that it cannot be.` : text };
   }
   /** The wake that waits for this step and lane, with the name of who is woken, or undefined. */

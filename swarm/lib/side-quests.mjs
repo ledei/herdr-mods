@@ -624,8 +624,11 @@ export function whoGoesOn(before, after, ended) {
       if (stopped) out.push({ ...at, why: stopped.why });
       else if (mine?.result === 'fail') out.push({ ...at, agent: was.lanes.builder.agent });
       else out.push({ ...at, why: 'a case failed, and the coordinator says who mends it' });
-    } else if (mine?.result === 'pass' && t.rounds && CHECKS.includes(at.lane) && at.lane !== mine.lane && !busyLane(t)) out.push(at);
-    else if (!ended && isFinished(was) && at.lane) out.push({ ...at, why: `a result came after the step was finished, and a ${at.lane} looks at it again` });
+    } else if (mine?.result === 'pass' && t.rounds && CHECKS.includes(at.lane) && at.lane !== mine.lane && !busyLane(t)) {
+      // The same code would fail again, and cost a round.
+      const work = (state) => JSON.stringify(state.files.filter((f) => f.tasks.includes(t.id)).map((f) => [f.repo, f.path, f.commits]));
+      out.push(mine.lane === 'builder' && work(whole(before)) === work(s) ? { ...at, why: `@${was.lanes.builder.agent} said it is done and changed nothing that was not known before`, byHand: true } : at);
+    } else if (!ended && isFinished(was) && at.lane) out.push({ ...at, why: `a result came after the step was finished, and a ${at.lane} looks at it again` });
   }
   return out;
 }

@@ -143,6 +143,15 @@ test('design: a yes while the plan waits for the approval does not send the plan
   await s.srv.approve(s.id);
   assert.equal(s.plan().stage, 'forge');
 
+  const team = await drawn(); // with an agent, so the plan has versions, each with the designs the team saw
+  await team.call('swarm_add', { name: 'read', role: 'researcher', workspace: 'reviewer', provider: 'claude', model: 'sonnet', effort: 'low', brief: 'read', task: 't' });
+  const about = team.ask().question;
+  assert.deepEqual((await team.call('swarm_propose')).failures ?? [], []);
+  assert.ok((await team.call('swarm_read', {})).versions);
+  team.add(await team.says(`#${about} yes`));
+  await team.srv.approve(team.id);
+  assert.equal(team.plan().stage, 'forge');
+
   const t = await drawn();
   const q = t.ask().question;
   await t.call('swarm_propose');

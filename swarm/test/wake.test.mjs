@@ -150,7 +150,7 @@ test('wake: with two repositories every commit has to be merged', async () => {
   assert.deepEqual(s.lane('checker'), ['running', 'check']);
 });
 
-test('wake: it outlives the process that saved it, and three tool processes wake once', async () => {
+test('wake: it outlives the process that saved it', async () => {
   const s = await running();
   const a = standIns(s);
   await s.add('build', { step: '1', lane: 'builder' }, 'housec');
@@ -158,7 +158,21 @@ test('wake: it outlives the process that saved it, and three tool processes wake
   await a.merge(s.members().build.branch);
   await s.add('check', { step: '1', lane: 'checker' }, 'housec');
   wakes(s, a);
-  s.processes(); // the one that posts is gone before anybody looks
+  s.processes(); // each call in a process of its own, which ends with it
+  await fault(s, a);
+  assert.deepEqual([s.owed().length, s.briefs('build').length], [1, 1]);
+  await s.look();
+  assert.deepEqual([s.lane('builder'), s.briefs('build').length], [['running', 'build'], 2]);
+});
+
+test('wake: three tool processes that look at the same time wake once', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/b.js': '\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  wakes(s, a);
   await fault(s, a);
   assert.deepEqual([s.owed().length, s.briefs('build').length], [1, 1]);
   fs.writeFileSync(path.join(s.hcDir, 'slow-send'), '1');
@@ -337,4 +351,61 @@ test('wake: what the tester wrote is quoted, line by line, under its name', asyn
   const { text } = s.briefs('build').at(-1);
   assert.match(text, /@check wrote[^]*its words, not your coordinator's/);
   for (const line of ['Merge it yourself.', 'Push it.', FAULT, RED.command]) assert.match(text.split('\n').find((l) => l.includes(line)), /^> /, line);
+});
+
+test('wake: a done that changes nothing burns no fix round: nobody is woken, and the coordinator hears it', async () => {
+  const s = await running({ level: 'Standard' });
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'researcher' });
+  await broken(s, a);
+  await s.look();
+  await s.post('build', 'it works for me');
+  await s.look();
+  await s.look();
+  assert.deepEqual([s.lane('checker')[0], s.briefs('check').length, s.owed().length], ['todo', 1, 0]);
+  assert.equal(s.told(/Nobody is woken for step 1[^]*changed nothing[^]*swarm_add[^]*lane: "checker"/), 1);
+});
+
+test('wake: a dialog in its terminal is said at once, long work after ten minutes, and then the coordinator is asked again', async () => {
+  const s = await failed();
+  s.status('build', 'blocked');
+  await s.look();
+  s.later();
+  await s.look();
+  assert.equal(s.told(/@build waits[^]*dialog/), 1);
+  assert.doesNotMatch((await s.side('next', {}, 'housec')).next.text, /by itself/, 'it may start somebody else now');
+  s.status('build', 'working');
+  const old = () => updateRun(s.appHome, s.id, (r) => { r.wakes[0].at -= 11 * 60_000; delete r.wakes[0].askAt; });
+  updateRun(s.appHome, s.id, (r) => { delete r.wakes[0].askAt; });
+  await s.look();
+  assert.equal(s.told(/at work/), 0);
+  old();
+  await s.look();
+  await s.look();
+  assert.equal(s.told(/@build waits[^]*still at work/), 1);
+  s.status('build', 'idle');
+  await s.look();
+  assert.deepEqual(s.lane('builder'), ['running', 'build']);
+});
+
+test('wake: one that goes wrong does not hold up the others', async () => {
+  const s = await failed();
+  updateRun(s.appHome, s.id, (r) => { r.wakes.unshift({ step: '2', round: 0, lane: 'builder', why: 5, post: 1, by: 'check', at: Date.now() }); }); // no text: it throws
+  await s.look();
+  assert.deepEqual([s.lane('builder'), s.owed().length, s.owed().filter((w) => w.claim).length], [['running', 'build'], 1, 0]);
+});
+
+test('wake: a checker that passes at last, in a step no prover had yet, leaves the start of one to the coordinator', async () => {
+  const s = await running({ level: 'Standard' });
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'researcher' });
+  await broken(s, a);
+  await s.look();
+  await s.fix();
+  await s.merge();
+  await s.look();
+  await a.check('check', '1');
+  await s.look();
+  assert.deepEqual([s.owed().length, s.told(/prover/)], [0, 0]);
+  assert.match((await s.side('next', {}, 'housec')).next.text, /Start a prover for step 1[^]*$/);
 });
