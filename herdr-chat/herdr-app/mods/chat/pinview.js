@@ -1,14 +1,31 @@
 // The Pinned card's rules, without GPUI (tests/host/pins.test.ts): when the tab
 // shows, its count, and which poster lines carry the agent's mark.
 
-// The tab: once the chat has a poster or a pin, or a key opened it. An older host has no pins state: never.
+// The tab: once the chat has a poster, a pin or an open question, or a key opened it. An older host has no
+// pins state: never.
 export function tabShown(pins, opened) {
   if (!pins) return false;
-  return Boolean(opened || pins.poster?.trim() || pins.pins?.length);
+  return Boolean(opened || pins.poster?.trim() || pins.pins?.length || questionCount(pins));
 }
 
-// The orange count: the agent's changes since the person last opened the card.
+// The agent's changes since the person last opened the card: the tab's dot.
 export const unseenCount = (pins) => pins?.unseen ?? 0;
+
+// ---- the agent's questions (pins.questions, protocol.md v3.18)
+
+// Still the person's to answer: the agent waits, nobody waits, or the answer never arrived.
+export const openQuestion = (q) => q.state === "waiting" || q.state === "open" || (q.state === "answered" && q.delivery === "undelivered");
+
+// Questions asked together are one record and count one each.
+export const partsOf = (q) => (q.kind === "questions" ? q.questions?.length || 1 : 1);
+
+// The number: the open parts, not those of another conversation. `reopened`: the ids the person opened with Change.
+export function questionCount(pins, reopened) {
+  return (pins?.questions ?? []).reduce((n, q) => n + ((openQuestion(q) && !q.earlier) || reopened?.has(q.id) ? partsOf(q) : 0), 0);
+}
+
+// Does an agent wait for one of them? Then the number is red.
+export const questionWaits = (pins) => (pins?.questions ?? []).some((q) => q.state === "waiting" && !q.earlier);
 
 // Per poster line, whether the agent changed it since the person looked (marks taken when the card opened).
 export function markedLines(poster, marks) {

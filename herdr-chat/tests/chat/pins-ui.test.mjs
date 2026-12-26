@@ -107,11 +107,12 @@ test("pins ui: the tab stays hidden with nothing pinned; a key opens the card an
   assert.equal(draw(card).length, 1, "closed, the key keeps the tab for this chat");
 });
 
-test("pins ui: closed, the tab counts the agent's changes; an older host shows nothing", () => {
+test("pins ui: closed, the agent's changes give a dot, not a number; an older host shows nothing", () => {
   assert.deepEqual(draw(view(null).card), []);
   const { card } = view(state({ poster: "# Goal", unseen: 2 }));
   const [tab] = draw(card);
-  assert.match(textOf(tab), /\b2\b/);
+  assert.ok(byId(tab, "pins-dot"));
+  assert.doesNotMatch(textOf(tab), /\d/);
 });
 
 test("pins ui: open, the poster with the agent's lines marked, its edit in the footer with Undo; seen goes to the host", async () => {
