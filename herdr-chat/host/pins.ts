@@ -9,9 +9,40 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { atomicWrite } from "./registry.ts";
+import type { Question } from "./providers/types.ts";
 
 export type Who = "you" | "agent";
 export type Pin = { id: string; text: string; author: string; by: Who; at: number; ts: number | null; item?: string };
+/** A session as a question remembers it: what the adapter has reported of it so far. */
+export type SessionKey = { provider: string; id: string | null; file: string | null };
+/** What was asked, as its dialog shows it. */
+export type QuestionBody = {
+  kind: "questions" | "select" | "confirm" | "input" | "editor";
+  title: string; message?: string; options?: string[]; placeholder?: string; prefill?: string;
+  questions?: Question[];
+};
+export type QuestionAnswer = { answers: Record<string, string | string[]> } | { value: string } | { confirmed: boolean };
+/** Why the agent stopped waiting. */
+export type Ended = "restart" | "stopped" | "turn" | "timeout" | "agent";
+/** A question the pin keeps (protocol.md v3.18 has each field and state). */
+export type QuestionView = QuestionBody & {
+  id: string;
+  asked: "wait" | "pin";
+  at: number;
+  timeoutAt?: number;
+  item?: string;
+  state: "waiting" | "open" | "answered" | "declined" | "withdrawn";
+  ended?: Ended;
+  earlier: boolean;
+  closed: boolean;
+  private: boolean;
+  answer?: QuestionAnswer;
+  delivery?: "sending" | "delivered" | "undelivered";
+  closedAt?: number;
+};
+/** `near`: the text of the message before it (`item`); `news`: declined, and the agent hasn't heard; `replaces`: its answer replaces one the agent has. */
+type Kept = Omit<QuestionView, "earlier"> & { session: SessionKey; near?: string; news?: boolean; replaces?: boolean };
+
 /** What the mod and the CLI get. */
 export type PinView = {
   poster: string;
@@ -27,9 +58,12 @@ export type PinView = {
   pins: Pin[];
   /** Agent edits waiting for the person to stop typing. */
   waiting: number;
+  /** The agent's questions, newest first. */
+  questions: QuestionView[];
 };
 
-type Stored = Omit<PinView, "undo" | "waiting"> & {
+type Stored = Omit<PinView, "undo" | "waiting" | "questions"> & {
+  questions: Kept[];
   /** This chat's tail signing key (stripPosterTail): stays in this file, never on the wire. (Not `key`: that one went out in old tails.) */
   secret: string;
   undo: { before: string; after: string } | null;
@@ -43,6 +77,8 @@ export const TYPING_MS = 2500;
 const MAX_POSTER = 16 * 1024;
 const MAX_PIN = 2000;
 const MAX_PINS = 50;
+/** Closed questions kept; the others are never dropped. */
+const MAX_CLOSED = 50;
 /** Revs kept for writers' buffers; the ones the agent was shown are kept longer (KEEP_READ), until its next turns. */
 const KEEP_REVS = 30;
 const KEEP_READ = 20;
@@ -172,13 +208,15 @@ function cameFrom(before: string[], after: string[], j: number): number | null |
 
 /** The poster and pins as the agent gets them after a prompt, with the one line that points at the command. */
 /** `before`: the message the tail goes after; the signature binds the two, so the tail can't be moved under another text. */
-export function posterTail(v: PinView, bin: string, key: string, before: string): string {
+export function posterTail(v: PinView, bin: string, key: string, before: string, q: AgentQuestions = { open: [], declined: [] }): string {
   const esc = (s: string) => s.replace(/<(\/?)chat-poster/gi, "<$1chat-poster\u200b");
   const pins = v.pins.map((p) => `- ${p.author}, pinned by ${p.by === "agent" ? "you" : "the person"}: ${esc(p.text).replace(/\s+/g, " ").slice(0, 400)}`);
   const body = [
     `This chat's Pinned poster, shared with the person (they may have changed it since your last turn; their edits never wake you). Read it, edit it or pin a message with \`${bin} pin\` (\`${bin} pin help\`); \`${bin} pin write --rev ${v.rev}\` writes from this rev.`,
     v.poster.trim() ? esc(v.poster) : "(The poster is empty.)",
     ...(pins.length ? ["Pinned messages:", ...pins] : []),
+    ...(q.open.length ? [`Your questions that are still open (you don't wait for them: an answer comes as a message; \`${bin} pin withdraw <id>\` takes back one you left with \`pin ask\`):`, ...q.open.map((x) => `- [${x.id}] ${esc(asText(x))}`)] : []),
+    ...(q.declined.length ? ["The person won't answer these:", ...q.declined.map((x) => `- [${x.id}] ${esc(asText(x))}`)] : []),
   ].join("\n");
   return `<chat-poster rev="${v.rev}" sig="${sign(key, v.rev, body, before)}">\n${body}\n</chat-poster>`;
 }
@@ -212,9 +250,83 @@ export function withLine(poster: string, line: string): string {
   return `${poster.replace(/(?<!\n)\n+$/, "")}${poster.trim() ? "\n" : ""}${line}`;
 }
 
+// ---------------------------------------------------------------- questions
+
+/** Open questions of the agent's session that nobody waits for, and those the person declined since it last heard. */
+export type AgentQuestions = { open: QuestionBodyWithId[]; declined: QuestionBodyWithId[] };
+type QuestionBodyWithId = QuestionBody & { id: string };
+
+/**
+ * The same conversation: by the ids, or the files where an id is missing (`by` "file": the files first).
+ * Nothing to compare is never the same: an answer must not land where the question wasn't asked.
+ */
+export function sameSession(a: SessionKey, b: SessionKey, by: "id" | "file" = "id"): boolean {
+  if (a.provider !== b.provider) return false;
+  for (const k of by === "id" ? (["id", "file"] as const) : (["file", "id"] as const)) if (a[k] && b[k]) return a[k] === b[k];
+  return false;
+}
+
+const oneLine = (s: string, max = 400) => s.replace(/\s+/g, " ").trim().slice(0, max);
+/** A question in one line. */
+export const asText = (q: QuestionBody): string =>
+  oneLine(q.kind === "questions" && q.questions?.length ? q.questions.map((x) => x.question).join(" ") : [q.title, q.message].filter(Boolean).join(" "));
+
+/** An answer as an op carries it, checked against what was asked. */
+export function readAnswer(kind: QuestionBody["kind"], options: string[] | undefined, a: Record<string, unknown>): QuestionAnswer {
+  if (kind === "confirm") {
+    if (typeof a.confirmed !== "boolean") throw new Error("confirm needs `confirmed: true|false`");
+    return { confirmed: a.confirmed };
+  }
+  if (kind === "questions") {
+    const given = a.answers;
+    if (!given || typeof given !== "object" || Array.isArray(given)) throw new Error("questions needs `answers: {questionId: string | string[]}`");
+    const answers: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(given)) {
+      if (typeof v === "string" || (Array.isArray(v) && v.every((x) => typeof x === "string"))) answers[k] = v;
+      else throw new Error(`Answer for ${k} must be a string or a list of strings`);
+    }
+    return { answers };
+  }
+  if (typeof a.value !== "string") throw new Error(`${kind} needs a string \`value\``);
+  if (kind === "select" && options && !options.includes(a.value)) throw new Error("Not one of the options");
+  return { value: a.value };
+}
+
+/** The message that brings answers to an agent that no longer waits. It starts with our words, so nothing in it can run as a command. */
+export function answerMessage(list: { q: QuestionBody; answer: QuestionAnswer; replaces?: boolean }[]): string {
+  const rows = list.flatMap(({ q, answer, replaces }) => {
+    const row = (question: string, a: string | string[] | undefined) => ({ question: oneLine(question), text: Array.isArray(a) ? a.join(", ") : a ?? "(no answer)", replaces });
+    if ("answers" in answer) return (q.questions ?? []).map((x) => row(x.question, answer.answers[x.id]));
+    return [row(asText(q), "confirmed" in answer ? (answer.confirmed ? "Yes" : "No") : answer.value)];
+  });
+  if (rows.length === 1) {
+    const r = rows[0]!;
+    return r.replaces ? `New answer to your question "${r.question}" (it replaces my earlier one): ${r.text}` : `Answer to your question "${r.question}": ${r.text}`;
+  }
+  return ["Answers to your questions:", ...rows.map((r) => `- "${r.question}": ${r.text}${r.replaces ? " (it replaces my earlier answer)" : ""}`)].join("\n");
+}
+
+// The start note says what the pin's questions are for while the card is still empty. Its words are fixed: an agent
+// may record and replay them, and the ones that carry it in the first message have only these taken off again
+// (stripStartNote). Changing them? Keep the old ones there too, or old conversations show them.
+const NOTE = [
+  "<chat-note>The person sees a Pinned card beside this chat. For a question you don't need answered before you go on, run `",
+  " pin ask \"<question>\"`: it waits in the card and the answer comes to you later as a message. `pin withdraw <id>` takes it back; `pin help` lists the rest.</chat-note>",
+] as const;
+export const startNote = (command: string): string => NOTE.join(command);
+
+/** A first message without the start note in front of it. Only the note's exact words go, so a message can't hide text in one. */
+export function stripStartNote(text: string): string {
+  if (!text.startsWith(NOTE[0])) return text;
+  const end = text.indexOf(NOTE[1], NOTE[0].length);
+  if (end < 0 || !/^(?:[\w-]+|"[^"\n]+" "[^"\n]+")$/.test(text.slice(NOTE[0].length, end))) return text;
+  const rest = text.slice(end + NOTE[1].length);
+  return rest === "" ? "" : rest.startsWith("\n\n") ? rest.slice(2) : text;
+}
+
 // ---------------------------------------------------------------- the store
 
-const empty = (): Stored => ({ secret: randomBytes(32).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
+const empty = (): Stored => ({ secret: randomBytes(32).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], questions: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
 
 export class PinBoard {
   readonly file: string;
@@ -230,6 +342,11 @@ export class PinBoard {
       if (existsSync(file)) this.s = { ...empty(), ...(JSON.parse(readFileSync(file, "utf8")) as Partial<Stored>) };
     } catch {}
     delete (this.s as { key?: string }).key; // an old file's key went out in its tails: never a secret
+    // The last host may have been killed: nothing it waited for, or had on its way, still is.
+    for (const q of this.s.questions) {
+      if (q.state === "waiting") this.end(q, "restart");
+      if (q.delivery === "sending") q.delivery = "undelivered";
+    }
     // Edits that waited when the last host stopped: nobody is typing now.
     if (this.s.pending.length) this.drain();
   }
@@ -239,10 +356,14 @@ export class PinBoard {
     return this.s.secret;
   }
 
-  view(): PinView {
-    const { pending, history, undo, secret, ...rest } = this.s;
+  /** `here`: whether a session is the one open now (without it, every question counts as this session's). */
+  view(here: (s: SessionKey) => boolean = () => true): PinView {
+    const { pending, history, undo, secret, questions, ...rest } = this.s;
     void history, secret;
-    return { ...rest, undo: undo !== null, waiting: pending.length };
+    return {
+      ...rest, undo: undo !== null, waiting: pending.length,
+      questions: questions.map(({ session, near, news, replaces, ...q }) => (void near, news, replaces, { ...q, earlier: !here(session) })),
+    };
   }
 
   /** The person typed within TYPING_MS. */
@@ -407,6 +528,126 @@ export class PinBoard {
     if (this.s.pins.length === n) return false;
     this.save();
     return true;
+  }
+
+  // ---- questions
+
+  /** Keeps a question; its id here. `near`: the text of `item`, the message before it. */
+  ask(body: QuestionBody, o: { asked: "wait" | "pin"; session: SessionKey; private?: boolean; timeoutAt?: number; item?: string; near?: string }): string {
+    const q: Kept = {
+      ...body, id: `q-${randomBytes(6).toString("hex")}`, asked: o.asked, at: this.now(), state: o.asked === "wait" ? "waiting" : "open", closed: false, private: o.private === true, session: o.session,
+      ...(o.timeoutAt !== undefined ? { timeoutAt: o.timeoutAt } : {}), ...(o.item ? { item: o.item, near: (o.near ?? "").slice(0, MAX_PIN) } : {}),
+    };
+    this.s.questions.unshift(q);
+    if (o.asked === "pin") this.s.unseen++;
+    this.save();
+    return q.id;
+  }
+
+  question(id: string): Readonly<Kept> | undefined {
+    return this.s.questions.find((q) => q.id === id);
+  }
+
+  private change(id: string, f: (q: Kept) => boolean | void): void {
+    const q = this.s.questions.find((x) => x.id === id);
+    if (q && f(q) !== false) this.save();
+  }
+
+  private end(q: Kept, why: Ended): void {
+    q.state = "open";
+    q.ended = why;
+    q.closed = false;
+    delete q.timeoutAt;
+  }
+
+  /** The agent stopped waiting: the question stays, for an answer that goes as a message. */
+  ended(id: string, why: Ended): void {
+    this.change(id, (q) => (q.state === "waiting" ? this.end(q, why) : false));
+  }
+
+  /** Closed in the chat, not here. */
+  closeHere(id: string, closed: boolean): void {
+    this.change(id, (q) => (q.state === "waiting" ? void (q.closed = closed) : false));
+  }
+
+  /** The person's answer; a private one is not kept. */
+  answered(id: string, answer: QuestionAnswer, delivery: "sending" | "delivered"): void {
+    this.change(id, (q) => {
+      // The agent has an answer, or was told there is none: this one replaces it.
+      if (q.delivery === "delivered" || q.state === "declined") q.replaces = true;
+      q.state = "answered";
+      q.closed = false;
+      delete q.timeoutAt;
+      delete q.closedAt;
+      delete q.news;
+      if (q.private) delete q.answer;
+      else q.answer = answer;
+      this.arrived(q, delivery);
+    });
+    this.dropClosed();
+  }
+
+  private arrived(q: Kept, delivery: "sending" | "delivered" | "undelivered"): void {
+    q.delivery = delivery;
+    if (delivery !== "delivered") return;
+    delete q.replaces;
+    q.closedAt = this.now();
+  }
+
+  /** The agent showed that it has these answers. */
+  delivered(ids: string[]): void {
+    for (const id of ids) this.change(id, (q) => (q.delivery && q.delivery !== "delivered" ? this.arrived(q, "delivered") : false));
+    this.dropClosed();
+  }
+
+  /** These answers, still on their way, won't arrive. */
+  undelivered(ids: string[]): void {
+    for (const id of ids) this.change(id, (q) => (q.delivery === "sending" ? this.arrived(q, "undelivered") : false));
+  }
+
+  /** The questions whose answer is on its way. */
+  sending(): string[] {
+    return this.s.questions.filter((q) => q.delivery === "sending").map((q) => q.id);
+  }
+
+  /** The person won't answer. `news`: the agent hears it with its next prompt. */
+  decline(id: string, news: boolean): void {
+    this.shut(id, "declined", news);
+  }
+
+  withdraw(id: string): void {
+    this.shut(id, "withdrawn", false);
+  }
+
+  private shut(id: string, state: "declined" | "withdrawn", news: boolean): void {
+    this.change(id, (q) => {
+      q.state = state;
+      q.closed = false;
+      q.closedAt = this.now();
+      delete q.timeoutAt;
+      delete q.delivery;
+      if (news) q.news = true;
+    });
+    this.dropClosed();
+  }
+
+  /** What the agent of this session should know with its next prompt. */
+  forAgent(here: (s: SessionKey) => boolean): AgentQuestions {
+    const mine = this.s.questions.filter((q) => here(q.session));
+    return { open: mine.filter((q) => q.state === "open" || q.delivery === "undelivered"), declined: mine.filter((q) => q.news) };
+  }
+
+  /** The agent heard that these were declined. */
+  told(ids: string[]): void {
+    for (const id of ids) this.change(id, (q) => delete q.news);
+  }
+
+  private dropClosed(): void {
+    const closed = this.s.questions.filter((q) => q.closedAt !== undefined).sort((a, b) => b.closedAt! - a.closedAt!);
+    if (closed.length <= MAX_CLOSED) return;
+    const gone = new Set(closed.slice(MAX_CLOSED));
+    this.s.questions = this.s.questions.filter((q) => !gone.has(q));
+    this.save();
   }
 
   /** Each pin's message in a new timeline, for the mod's scroll and its Pin button; none found: no id. */
