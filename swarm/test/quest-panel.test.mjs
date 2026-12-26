@@ -404,6 +404,27 @@ test("the Plan tab shows the report, and the design that waits, and the plan is 
   assert.ok(pictures.includes("data/herdr-swarm/q1/asked/7.png"), "the picture they are asked about");
 });
 
+test("a refused Approve shows on its own quest only", async () => {
+  const other = waiting();
+  other.selected.swarmId = "q2";
+  const view = await open(waiting(), { text: "# Plan" });
+  await look(view);
+  reply = (a) => (a[0] === "approve" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "Another plan is newer" }), stderr: "" } : null);
+  await press(view, "approve-run");
+  reply = null;
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved Another plan is newer /);
+  await poll(view, other);
+  assert.doesNotMatch(lineOf(view.render(cx)), /not approved|Another plan is newer/, "nobody tried to approve this one");
+  const building = quest();
+  building.selected.swarmId = "q3";
+  await poll(view, building);
+  view.render(cx);
+  await poll(view, waiting());
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved Another plan is newer /, "back on its own quest it still says why");
+  await poll(view, waiting(), "# Plan 2");
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved The plan was updated Another plan is newer /, "and beside the newer plan, which is what it speaks of");
+});
+
 test("Approve design sends the person's own yes to that question, once, after its second", async () => {
   const view = await open(design());
   await press(view, "approve-design");
@@ -418,6 +439,14 @@ test("Approve design sends the person's own yes to that question, once, after it
   await press(view, "approve-design");
   assert.equal(sent("post-person").length, 1, "another design rests again");
   assert.match(lineOf(view.render(cx)), /^Design ready/);
+});
+
+test("a question about another design takes the place of the one that rested: Approve design rests again", async () => {
+  const view = await open(design());
+  await look(view);
+  await poll(view, design({ question: 9, title: "Another page" }));
+  await press(view, "approve-design");
+  assert.deepEqual(sent("post-person"), []);
 });
 
 test("a design that is not approved says why, and can be pressed again", async () => {
@@ -443,6 +472,20 @@ test("Complete quest closes the quest, says what it does meanwhile, and says why
   assert.match(lineOf(tree), /^The quest was not completed Changes that nobody has saved are left in a worktree\. Complete quest$/);
   assert.equal(byId(tree, "not-closed"), null, "said once, not twice");
   assert.deepEqual(sent("kill").map((a) => JSON.parse(a[2])), [{ swarm_id: "q1", name: "all" }]);
+});
+
+test("Complete without saving rests when it comes: a press in its first second can't close the quest without its records", async () => {
+  const view = await open(review());
+  await look(view);
+  reply = (a) => (a[1] === "swarm_kill" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "The copy failed", noRecord: true }), stderr: "" } : null);
+  await press(view, "complete-quest");
+  reply = null;
+  ran = [];
+  await press(view, "close-without-saving");
+  assert.deepEqual(sent("kill"), []);
+  await pass(1100);
+  await press(view, "close-without-saving");
+  assert.deepEqual(sent("kill").map((a) => JSON.parse(a[2])), [{ swarm_id: "q1", name: "all", withoutRecord: true }]);
 });
 
 test("a report about a quest that didn't go well says so, and nobody completes it over an agent at work", async () => {
@@ -502,6 +545,18 @@ test("Send it sends the words and decides nothing, and they are never lost", asy
   await look(view);
   await press(view, "approve-run");
   assert.equal(sent("approve").length, 1);
+});
+
+test("Send it rests when it comes: a double press on Approve or Complete quest sends nothing", async () => {
+  for (const [snapshot, text, id] of [[waiting(), "# Plan", "approve-run"], [review(), null, "complete-quest"]]) {
+    const view = await open(snapshot, { text });
+    write(view, "not yet");
+    await look(view);
+    await press(view, id);
+    assert.ok(byId(view.render(cx), "wait-send"), id);
+    await press(view, "wait-send");
+    assert.deepEqual(sent("post-person"), [], id);
+  }
 });
 
 test("a yes to a question is no word about the plan", async () => {
@@ -585,6 +640,38 @@ test("words that the engine never answered for come back too", async () => {
   view.sendBoardPost(cx);
   await rest();
   assert.equal(view.composerInput.value(), "Hello");
+});
+
+test("words that could not be sent while you wrote on stay in reach, and what you write now is not touched", async () => {
+  const other = quest();
+  other.selected.swarmId = "q2";
+  const no = { "it is refused": () => ({ code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" }), "no answer ever comes": () => Promise.reject(new Error("timed out")) };
+  for (const [how, fails] of Object.entries(no)) {
+    const view = await open(quest(), { view: "studio" });
+    let answer;
+    /** Sends what is in the box, writes on, and then the send fails. */
+    const send = async (words, then) => {
+      write(view, words);
+      reply = (a) => (a[0] === "post-person" ? new Promise((r) => { answer = r; }) : null);
+      view.sendBoardPost(cx);
+      write(view, then);
+      answer(fails());
+      await rest();
+      assert.equal(view.composerInput.value(), then, `${how}: what they write now stays as it is`);
+    };
+    await send("First", "Sec");
+    assert.equal(textOf(byId(view.render(cx), "not-sent")), "Not sent First Put back", how);
+    await send("Second", "Third ");
+    assert.equal(textOf(byId(view.render(cx), "not-sent")), "Not sent First Second Put back", `${how}: twice, and both are there`);
+    await poll(view, other);
+    assert.equal(byId(view.render(cx), "not-sent"), null, "it belongs to its own quest");
+    await poll(view, quest());
+    const button = byId(view.render(cx), "not-sent-back");
+    button.on.click({}, cx);
+    button.on.click({}, cx); // a double press
+    assert.equal(view.composerInput.value(), "First Second Third ", `${how}: their own press puts it in front, and nothing is lost`);
+    assert.equal(byId(view.render(cx), "not-sent"), null);
+  }
 });
 
 test("the card stays above the message box when the chat is hidden, and the makers to go on with are buttons that rest too", async () => {
