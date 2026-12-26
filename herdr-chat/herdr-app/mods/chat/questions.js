@@ -24,6 +24,7 @@ export class QuestionsForm {
     this.others = new Map(); // question id → InputState ("Other"), the card's
     this.pinned = new Map(); // question id → the pin's
     this.written = new Set(); // question ids whose text the person wrote
+    this.kept = pin; // its card only closes in the chat (Esc)
     this.otherFocus = null; // the question id whose Other field has the keyboard
     questions.forEach((q, qi) => {
       this.picked.set(q.id, new Set());
@@ -290,13 +291,14 @@ export class QuestionsForm {
 
   hint() {
     const q = this.questions[this.cur.q];
-    if (!q) return "Enter submits · Esc cancels";
+    const esc = this.kept ? "Esc closes" : "Esc cancels";
+    if (!q) return `Enter submits · ${esc}`;
     const typing = this.otherFocus != null;
     const plan = this.enterPlan(typing);
     const enter = { type: "Enter types an answer", back: "Enter goes back", submit: "Enter submits" }[plan.then] ?? (plan.choose == null ? "Enter next" : "Enter picks");
     if (typing) return `${enter} · Esc goes back`;
     const n = Math.min(this.optionCount(q), 9);
-    return ["↑↓ move", q.multiSelect && "Space ticks", enter, n > 1 ? `1–${n} choose` : n === 1 && "1 chooses", "Esc cancels"].filter(Boolean).join(" · ");
+    return ["↑↓ move", q.multiSelect && "Space ticks", enter, n > 1 ? `1–${n} choose` : n === 1 && "1 chooses", esc].filter(Boolean).join(" · ");
   }
 
   // `id`: the dialog's, so a new card's questions start scrolled to the top. `scroll`: the list's
@@ -531,9 +533,18 @@ export class PinQuestions {
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => onPress(cx)).child(text);
   }
 
-  // An agent's words as one kind of text: no pictures, no HTML.
+  // An agent's words: no pictures, no HTML. Each line is its own text, as on the poster: lineMarkdown reads one
+  // line, and in a joined text the next line could undo what it did.
   words(md, id, text) {
-    return md(id, String(text ?? "").split("\n").map(lineMarkdown).join("\n"));
+    const lines = String(text ?? "").split("\n");
+    if (lines.length === 1) return md(id, lineMarkdown(lines[0]));
+    return v_flex().gap(1).children(lines.map((l, i) => (l.trim() ? h_flex().child(md(`${id}-${i}`, lineMarkdown(l))) : div().h(6))));
+  }
+
+  // Who asks, on a private question only: an MCP server's form names its server in the title, and may ask for a
+  // password.
+  asker(t, q, md) {
+    return q.private && q.kind === "questions" && q.title ? [div().px(6).text_size(11.5).text_color(t.muted).child(this.words(md, `pins-qa-${q.id}`, q.title))] : [];
   }
 
   card(q, { t, agent, md, late, unsent }) {
@@ -545,7 +556,9 @@ export class PinQuestions {
     const message = q.kind !== "questions" && q.message ? [div().px(6).text_size(12.5).text_color(t.muted).child(this.words(md, `pins-qm-${q.id}`, q.message))] : [];
     const kept = unsent(q) ? answerTexts(q) : null;
     const form = q.earlier ? null : this.forms.get(q.id);
+    card.children(this.asker(t, q, md));
     card.children(parts.map((p, k) => v_flex().gap(6).when(k > 0, (e) => e.pt(12).border_t_1().border_color(t.border))
+      .children(q.private && p.header ? [div().px(6).text_size(11).text_color(t.dim).child(p.header)] : [])
       .child(title(p))
       .children(k === 0 ? message : [])
       .children(kept ? [div().px(6).text_size(12.5).child(kept[k])] : form ? [this.answerRows(t, q, p, form, late.get(q.id))] : [])));
@@ -592,6 +605,7 @@ export class PinQuestions {
       : texts?.[k] ?? (q.private ? "Answered. The answer isn’t kept." : "Answered with your edited message.");
     const canChange = !q.earlier && (q.state === "declined" || q.delivery === "delivered");
     return v_flex().id(`pins-done-${q.id}`).flex_none().px(11).py(8).gap(8).rounded(12).bg(t.background).border_1().border_color(t.border).text_size(12.5)
+      .children(this.asker(t, q, md))
       .children(formParts(q).map((p, k) => v_flex()
         .child(div().text_color(t.muted).child(this.words(md, `pins-dt-${q.id}-${p.id}`, p.question)))
         .child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).child(said(k)))

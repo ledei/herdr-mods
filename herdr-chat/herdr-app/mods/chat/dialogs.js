@@ -66,6 +66,7 @@ export class DialogCard {
     this.id = null;
     this.field = null;
     this.form = null;
+    this.kept = null; // the pin's form, when the dialog is a question the pin keeps
     this.textDialog = false;
     this.sel = 0;
     this.gateScope = 0;
@@ -81,12 +82,17 @@ export class DialogCard {
   }
 
   // Called with the current dialog whenever state changes (task/event context).
-  sync(dialog) {
-    if ((dialog?.id ?? null) === this.id) return false;
+  // `kept`: that question's form in the pin (questions.js). The card draws it and never releases it, so its
+  // words stay when the card goes, and it is the pin's when the card comes back.
+  sync(dialog, kept = null) {
+    if ((dialog?.id ?? null) === this.id && kept === this.kept) return false;
     const hadKeyboard = this.textDialog || this.form?.otherFocus != null;
-    this.field?.release?.();
+    if (!this.kept) {
+      this.field?.release?.();
+      this.form?.release();
+    }
+    this.kept = kept;
     this.field = null;
-    this.form?.release();
     this.form = null;
     this.scroll?.release();
     this.scroll = dialog?.method === "select" || dialog?.method === "questions" ? base.ScrollHandle?.new() ?? null : null;
@@ -99,14 +105,17 @@ export class DialogCard {
     const deny = dialog?.method === "permission" ? dialog.choices?.find((x) => x.kind === "deny") : null;
     if (deny) this.field = InputState.new({ placeholder: `${deny.reasonPrompt || "Reason if denying"} (optional)…` });
     if (dialog?.method === "questions") {
-      this.form = new QuestionsForm(dialog.questions ?? [], { onChange: this.onChange, focusComposer: this.focusComposer });
+      this.form = kept ?? new QuestionsForm(dialog.questions ?? [], { onChange: this.onChange, focusComposer: this.focusComposer });
     }
-    if (dialog?.method === "input") this.field = InputState.new({ placeholder: dialog.placeholder ?? "", value: dialog.prefill ?? "" });
-    if (dialog?.method === "editor") {
-      this.field = TextareaState.new({ placeholder: dialog.placeholder ?? "", value: dialog.prefill ?? "" });
-      this.field.set_auto_grow(3, 12);
+    if (kept && (dialog?.method === "input" || dialog?.method === "editor")) this.field = kept.others.get("v");
+    else {
+      if (dialog?.method === "input") this.field = InputState.new({ placeholder: dialog.placeholder ?? "", value: dialog.prefill ?? "" });
+      if (dialog?.method === "editor") {
+        this.field = TextareaState.new({ placeholder: dialog.placeholder ?? "", value: dialog.prefill ?? "" });
+        this.field.set_auto_grow(3, 12);
+      }
+      this.field?.on?.("change", (_e, cx) => this.onChange?.(cx));
     }
-    this.field?.on?.("change", (_e, cx) => this.onChange?.(cx));
     this.textDialog = dialog?.method === "input" || dialog?.method === "editor";
     if (this.textDialog) this.field.focus();
     else if (hadKeyboard) this.focusComposer();
@@ -198,7 +207,7 @@ export class DialogCard {
         .on_click((_e, cx) => answer("confirm", true, cx)).child("Yes");
       body = v_flex().gap(6)
         .child(h_flex().w_full().gap(6).child(noBtn).child(yesBtn))
-        .child(div().px(6).pb(2).text_size(11).text_color(t.dim).child("↑↓ switch · Enter confirm · Esc cancel"));
+        .child(div().px(6).pb(2).text_size(11).text_color(t.dim).child(`↑↓ switch · Enter confirm · Esc ${this.kept ? "close" : "cancel"}`));
     } else {
       const field = d.method === "editor"
         ? Textarea.new(this.field).w_full().px(10).py(8).rounded(14).border_1().border_color(alpha(g.input, 0.9)).bg(g.recessed).text_size(12.5)
@@ -252,7 +261,12 @@ export class DialogCard {
             .text_size(10.5).text_color(t.dim).child(`+${pending - 1}`)))
           .when(left != null, (e) => e.child(div().h(22).px(7).rounded(7).flex().items_center().bg(g.recessed)
             .text_size(10.5).text_color(t.dim).child(`${left}s`)))
-          .child(div().id("dlg-cancel").h(26).px(8).rounded(8).flex().items_center().cursor_pointer()
+          // A question the pin keeps only closes here: a cross, never a no.
+          .child(this.kept && d.method !== "permission"
+            ? div().id("dlg-cancel").w(28).h(28).rounded(6).flex().items_center().justify_center().cursor_pointer()
+              .hover((s) => s.bg(g.hover)).tooltip("Answer later in the pin")
+              .on_click((_e, cx) => answer("cancel", null, cx)).child(icon("x", 14).text_color(t.muted))
+            : div().id("dlg-cancel").h(26).px(8).rounded(8).flex().items_center().cursor_pointer()
             .bg(alpha(g.recessed, 0.7)).border_1().border_color(alpha(g.border, 0.7))
             .text_size(11).text_color(t.dim).hover((s) => s.bg(g.hover).text_color(t.foreground))
             .on_click((_e, cx) => (cancelLabel === "deny" ? answer("choice", this.choiceFor(d, "escape"), cx) : answer("cancel", null, cx)))
