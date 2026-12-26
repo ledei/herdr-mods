@@ -135,7 +135,7 @@ const mocks = {
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = (cmd, args) => globalThis.__exec(cmd, args);
     export const focused = () => ({ terminal: "t1", tab: "a" }); export const agents = () => [{ address: "t1", tab: "a" }]; export const nextCommand = () => new Promise(no);
-    export const notify = no; export const openOverlay = no; export const run = no; export const readTextFile = (p) => globalThis.__read(p); export const writeTextFile = async () => {};
+    export const notify = (n) => { globalThis.__toasts.push(n); }; export const layout = () => globalThis.__layout; export const openOverlay = no; export const run = no; export const readTextFile = (p) => globalThis.__read(p); export const writeTextFile = async () => {};
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; globalThis.__onShared?.(k, v); return null; };
     export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => new Promise(no);`,
 };
@@ -165,7 +165,7 @@ before(async () => {
 after(() => { Date.now = realNow; hooks.deregister(); });
 beforeEach(() => {
   [timers, ran, reply, shown] = [[], [], null, null];
-  Object.assign(globalThis, { __shared: {}, __onShared: null, __typing: 0, __oldKit: false, __read: async () => null });
+  Object.assign(globalThis, { __shared: {}, __onShared: null, __typing: 0, __oldKit: false, __layout: null, __toasts: [], __read: async () => null });
 });
 
 const PLAN_FILE = "/tmp/q/plan.md";
@@ -400,6 +400,104 @@ test("ask: a part can be picked from a list, and that is what is left on a Herdr
   assert.equal(textOf(byId(tree(view), "quotes")).slice(0, 34), "Step 2: The switch Three choices: ");
 });
 
+test("ask: the line over the plan says that it can be marked, and only where it can", async () => {
+  const line = (view) => textOf(byId(tree(view), "plan-approval"));
+  const MARK = /To change something, mark it in the plan or write below\./, WRITE = /To change something, write below\./;
+  const view = await open();
+  assert.match(line(view), MARK);
+  view.viewMode = "studio";
+  assert.match(line(view), MARK, "Read plan leads there");
+  view.viewMode = "plan";
+  view.widthPt = 200; // the two choices would not fit
+  assert.match(line(view), WRITE);
+  assert.match(line(await open(quest(), { text: null })), /^(?!.*mark it)/, "a plan that cannot be read");
+  globalThis.__oldKit = true;
+  assert.match(line(await open()), WRITE, "a Herdr that tells no markings");
+});
+
+/** B is picked, and its snapshot is here; its plan is still being read. */
+async function toQuestB(view) {
+  globalThis.__read = (p) => (p === PLAN_FILE ? Promise.resolve(PLAN) : new Promise(() => {}));
+  view.pinSwarm("q2");
+  shown = quest({ id: "q2", plan: { planFile: "/tmp/q2/plan.md" } });
+  view.polling = false;
+  view.refresh(cx);
+  await rest();
+  assert.equal(view.viewState().swarmId, "q2");
+}
+
+test("ask: marked words never go to another quest: the two choices go when another quest is shown", async () => {
+  const view = await open();
+  mark(view, "@build knows");
+  assert.ok(byId(tree(view), "mark-menu"));
+  await toQuestB(view);
+  assert.equal(byId(tree(view), "mark-menu"), null, "its plan is not here yet");
+  assert.equal(view.marks.size, 0);
+  const away = await open(); // the same with another tab in front meanwhile
+  mark(away, "@build knows");
+  away.viewMode = "studio";
+  await toQuestB(away);
+  tree(away);
+  away.viewMode = "plan";
+  assert.equal(byId(tree(away), "mark-menu"), null);
+});
+
+test("ask: a press on the menu's edge chooses nothing, and the menu closes with its marking; a press on a choice counts though it ends the marking", async () => {
+  const drop = (view) => { for (const v of views(tree(view))) v.on.marked?.(null, cx); };
+  const down = (view) => byId(tree(view), "mark-menu").on.down({}, cx);
+  const up = (view) => byId(tree(view), "plan-stage-wrap").on.up({ position: { x: 0, y: 0 } }, cx);
+  let view = await open();
+  mark(view, "@build knows");
+  down(view); up(view);
+  await pass(100);
+  assert.ok(byId(tree(view), "mark-menu"), "the words are still marked");
+  drop(view); // a click elsewhere
+  assert.equal(byId(tree(view), "mark-menu"), null);
+  view = await open();
+  mark(view, "@build knows");
+  down(view); drop(view); up(view); // the press on the edge itself ended the marking
+  await pass(100);
+  assert.equal(byId(tree(view), "mark-menu"), null);
+  view = await open();
+  mark(view, "@build knows");
+  down(view); drop(view); up(view);
+  await press(view, "mark-explain"); // the click comes with the release
+  await pass(100);
+  assert.equal(posts().length, 1);
+});
+
+test("ask: Escape closes the two choices, and no other key does", async () => {
+  const view = await open();
+  mark(view, "@build knows");
+  const key = (k) => byId(tree(view), "plan-stage-wrap").on.key({ key: k }, cx);
+  for (const k of ["a", "enter", "shift"]) key(k);
+  assert.ok(byId(tree(view), "mark-menu"));
+  key("escape");
+  assert.equal(byId(tree(view), "mark-menu"), null);
+});
+
+test("ask: a quote added while a send fails stays, and so do the quotes above the box when another part is explained", async () => {
+  let view = await open();
+  let answer;
+  reply = (a) => (a[0] === "post-person" ? new Promise((r) => { answer = r; }) : null);
+  const quoted = () => view.quotes.get("q1")?.map((q) => q.src);
+  await ask(view, "Three choices");
+  view.sendBoardPost(cx);
+  await rest();
+  view.unmark(); // as the kit does at the next press
+  await ask(view, "@build knows");
+  answer(REFUSED);
+  await rest();
+  assert.deepEqual([quoted(), view.notSent.get("q1").quotes.map((q) => q.src)], [["@build knows"], ["Three choices"]]);
+  reply = null;
+  view = await open();
+  await ask(view, "Three choices");
+  view.unmark();
+  mark(view, "@build knows");
+  await press(view, "mark-explain");
+  assert.deepEqual([posts().length, quoted()], [1, ["Three choices"]]);
+});
+
 test("ask: to have something explained is no wish to change the plan", () => {
   const wrote = (text) => state.buildStudioViewState(quest({ posts: [{ seq: 5, ts: 9, from: "user", as_person: true, to: ["coordinator"], text }] })).waits.wrote;
   assert.equal(wrote(chat.quoteText([{ head: "Goal", text: "x" }], "")), false);
@@ -432,6 +530,51 @@ test("approve: Complete stops the same way", async () => {
   await press(view, "complete-quest");
   assert.deepEqual(ran.filter((a) => /kill|complete|close/.test(a.join(" "))), []);
   assert.match(textOf(byId(tree(view), "wait-line")), /or the quest ends without it\. Complete without it Put back$/);
+});
+
+const COPY_FAILED = { code: 1, stdout: JSON.stringify({ ok: false, error: "The copy failed", noRecord: true }), stderr: "" };
+const kills = () => ran.filter((a) => a.includes("swarm_kill")).map((a) => JSON.parse(a.at(-1)));
+/** Words of theirs that are not sent, each kind with the button that brings it on. */
+const UNSENT = [["typed", (v) => type(v, "one more"), "Send it"], ["quoted", (v) => v.quotes.set("q1", [{ src: "x", head: "Goal", first: "Goal", text: "x" }]), "Send it"], ["held", (v) => v.notSent.set("q1", { text: "one more", quotes: [] }), "Put back"]];
+
+test("approve: Complete without saving stops over words that are not sent, and then does what they chose", async () => {
+  for (const [what, write, button] of UNSENT) {
+    const view = await open(reported("Done."));
+    reply = (a) => (a[1] === "swarm_kill" ? COPY_FAILED : null);
+    await press(view, "complete-quest");
+    tree(view); await pass(1100);
+    reply = null; ran = [];
+    write(view);
+    await press(view, "close-without-saving");
+    assert.deepEqual(kills(), [], what);
+    assert.match(textOf(byId(tree(view), "wait-line")), new RegExp(`Your message is not sent yet .* the quest ends without it\\. Complete without it ${button}$`), what);
+    await press(view, "wait-anyway");
+    assert.deepEqual(kills(), [], "it rests first");
+    await pass(1100);
+    await press(view, "wait-anyway");
+    assert.deepEqual(kills(), [{ swarm_id: "q1", name: "all", withoutRecord: true }], `${what}: not the copy again, which fails again`);
+  }
+});
+
+test("approve: Close without saving on the card stops the same way", async () => {
+  for (const [what, write, button] of UNSENT) {
+    const view = await open(quest({ plan: { stage: "forge", council: null } }));
+    view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true };
+    write(view);
+    await press(view, "close-without-saving");
+    assert.deepEqual(kills(), [], what);
+    assert.match(textOf(byId(tree(view), "not-closed")), new RegExp(`Your message is not sent yet\\. Send it first, or the quest ends without it\\. Close without it ${button}$`), what);
+    await press(view, "close-anyway");
+    assert.deepEqual(kills(), [], "it rests first");
+    await pass(1100);
+    if (button === "Put back") { await press(view, "close-back"); assert.equal(view.composerInput.value(), "one more"); tree(view); await pass(1100); }
+    await press(view, "close-anyway");
+    assert.deepEqual(kills(), [{ swarm_id: "q1", name: "all", withoutRecord: true }], what);
+  }
+  const view = await open(quest({ plan: { stage: "forge", council: null } }));
+  view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true };
+  await press(view, "close-without-saving");
+  assert.equal(kills().length, 1, "nothing unsent: as before");
 });
 
 test("#1418: a send that fails after they picked another quest does not come back in that quest's box", async () => {
@@ -551,4 +694,33 @@ test("design: Open in Atelier shows the tab that has it, never one from another 
   await press(view, "open-atelier");
   await settle();
   assert.deepEqual(side.asks.map((a) => [a.op, a.canvas ?? a.id]), [["select", "atelier:7"], ["new", "/c/mode"]]);
+});
+
+test("Atelier: a side panel without it says so for both buttons; one where it is only slow says nothing", async () => {
+  const panel = (...ids) => ({ id: "root", children: [{ id: "panel", children: [{ id: "panel-body", children: ids.map((id) => ({ id })) }] }] });
+  for (const [what, tree_, said] of [["none", panel("files", "swarm"), 1], ["no side panel", { id: "root", children: [] }, 1], ["slow", panel("files", "swarm", "atelier"), 0], ["a Herdr that tells no layout", null, 0]]) {
+    for (const button of ["open-diagram", "open-atelier"]) {
+      const view = await open(quest({ whoDoesWhat: ROWS }));
+      Object.assign(view, { designs: [DESIGN], designsFor: "q1", designSel: button === "open-atelier" ? "a" : "#who" });
+      Object.assign(globalThis, { __layout: tree_, __toasts: [] });
+      reply = inBox("/h/q1/drawing");
+      await press(view, button); // nobody answers the ask
+      await settle();
+      assert.deepEqual(globalThis.__toasts.map((t) => [t.title, t.body]), said ? [["Atelier can't be shown", "This side panel has no Atelier tab."]] : [], `${what}, ${button}`);
+    }
+  }
+});
+
+test("diagram: when it can't be made it says why, in words", async () => {
+  for (const [answer, why] of [[{ code: 1, stdout: JSON.stringify({ ok: false, error: "The plan file is not there." }), stderr: "" }, "The plan file is not there."],
+    [{ code: 0, stdout: "{}", stderr: "" }, "No drawing came back."], [{ code: 3, stdout: "", stderr: "" }, "The quest tool stopped (exit 3)."]]) {
+    const view = await open(quest({ whoDoesWhat: ROWS }));
+    globalThis.__toasts = [];
+    await press(view, "doc-who");
+    reply = (a) => (a[0] === "diagram" ? answer : null);
+    await press(view, "open-diagram");
+    await settle();
+    assert.deepEqual(globalThis.__toasts.map((t) => [t.title, t.body]), [["The diagram could not be made", why]]);
+    assert.equal(textOf(byId(tree(view), "open-diagram")), "Diagram", "it can be pressed again");
+  }
 });
