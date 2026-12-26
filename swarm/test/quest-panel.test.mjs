@@ -645,8 +645,10 @@ test("an answer that didn't arrive can be given again", async () => {
   await look(view);
   reply = (a) => (a[0] === "answer-dialog" ? { code: 1, stdout: "{}", stderr: "gone" } : null);
   await press(view, "ans-deny-a");
+  await look(view);
   reply = (a) => (a[0] === "answer-dialog" ? Promise.reject(new Error("timed out")) : null);
   await press(view, "ans-deny-a");
+  await look(view);
   reply = null;
   await press(view, "ans-deny-a");
   assert.equal(answers().length, 3);

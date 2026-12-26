@@ -1044,11 +1044,10 @@ export default class SwarmStudio extends View {
     this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone, onFail);
   }
 
-  /** The call is over. A press did nothing while it ran, and an impatient one just after it does nothing either: what approves, completes or closes rests again. */
+  /** The call is over. A press did nothing while it ran, and an impatient one just after it does nothing either: every button that decides rests again. */
   callOver() {
     this.busyAction = null;
-    delete this.onScreen.wait;
-    delete this.onScreen.close;
+    this.onScreen = {};
   }
 
   runSwarmArgs(args, label, cx, onDone = null, onFail = null) {
@@ -2426,7 +2425,7 @@ export default class SwarmStudio extends View {
     if (!a) return [];
     const { n, d } = a, id = n.name, face = `${st.swarmId}|${a.face}`, sent = this.answered === face;
     this.nextFaces.ask = face;
-    const resting = sent || rests(this.onScreen.ask, face, Date.now());
+    const resting = sent || Boolean(this.busyAction) || rests(this.onScreen.ask, face, Date.now());
     // A press answers this card, once: not while it rests, and not when another one has come since it was drawn.
     const when = (act) => (cx) => {
       if (this.busyAction || this.answered === face || rests(this.onScreen.ask, `${st.swarmId}|${this.asksNow(this.viewState())[0]?.face}`, Date.now()) || this.onScreen.ask.face !== face) return;
