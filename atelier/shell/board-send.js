@@ -40,16 +40,23 @@ export function check(m) {
 export function createSends({ clock, state, toApp, tell, now = Date.now }) {
   const steps = new Map(); // file → {n: steps under way, at: when the last one ended}
   const open = new Map(); // ref → {b, loads, end}
+  let fresh = clock.now(); // when the page came on the screen, or last refused a send because it just had
   function gate(b) {
     const s = state(), st = steps.get(b.file);
     need(s.app, 'Changes can only be sent from Atelier in Herdr');
     need(!s.hidden, 'This drawing is not on the screen now');
     need(s.playing === b.file && s.page === b.page, 'Only the drawing that plays can send changes');
+    if (clock.now() - fresh < QUIET_MS) { // before the reasons below: a drawing that sends all the time would get through when one of them ends
+      fresh = clock.now();
+      throw new Error('Atelier has just come on the screen. Wait two seconds, then send again');
+    }
     need(b.ready, 'The drawing is still loading');
     need(!st || (!st.n && clock.now() - st.at >= QUIET_MS), 'An agent is trying this drawing now');
     need(![...open.values()].some((o) => o.b === b && o.loads === b.loads), 'The last changes are still on their way');
   }
   return {
+    /** The page shows again after it was hidden. */
+    shown() { fresh = clock.now(); },
     /** An agent's step in that board begins; returns: it ended. */
     step(file) {
       const st = steps.get(file) ?? { n: 0, at: 0 };
