@@ -132,6 +132,50 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
   return { error: now.error ?? null, nodes, steps: drawnSteps, zones };
 }
 
+// ---- The same as a table, for the Quest panel ----
+
+let sentences = null;
+/** The sentences under a box about what it waits to switch to, made by the board's own words. */
+function waitsOf(node, waiting) {
+  if (!waiting.length) return [];
+  sentences ??= new Function('D', 'MAKERS', `${part('draw.js')}\nreturn about;`)({ steps: [] }, MAKERS);
+  return waiting.map((w) => sentences({ kind: 'agent', members: node.members, steps: [], check: [], runs: [], waiting: [w] }));
+}
+
+/**
+ * What drawingOf() says as rows: { rows: [{ group } | { id, name, builds: [cell], checks: [cell] }] }, a cell { names, maker,
+ * model, effort, waits: [sentence] }. The steps stand in the order they can run; who looks at everything comes last. No rows
+ * when nobody is named for anything. { error } when the plan could not be read.
+ */
+export function tableOf({ error, nodes, steps }) {
+  if (error) return { error };
+  const byKey = new Map(nodes.map((n) => [n.key, n]));
+  const cells = (names) => names.map((n) => byKey.get(n)).flatMap((n) => n.runs.map((r) => ({
+    names: r.members, maker: r.maker, model: r.modelName, effort: r.effort,
+    waits: waitsOf(n, (n.waiting ?? []).filter((w) => w.members.some((m) => r.members.includes(m)))),
+  })));
+  const waves = new Map(); // step -> how many must be done before it, one after the other
+  const waveOf = (s) => {
+    if (!waves.has(s.id)) {
+      waves.set(s.id, 0); // a ring of steps ends here
+      waves.set(s.id, Math.max(0, ...steps.filter((x) => x.id !== s.id && s.after.includes(x.id)).map((x) => waveOf(x) + 1)));
+    }
+    return waves.get(s.id);
+  };
+  steps.forEach(waveOf);
+  const rows = [];
+  let under = null;
+  const group = (words) => { if (under !== words) rows.push({ group: under = words }); };
+  for (const wave of [...new Set(waves.values())].sort((a, b) => a - b)) {
+    const now = steps.filter((s) => waves.get(s.id) === wave);
+    group(`${rows.length ? 'Then' : 'First'}${now.length > 1 ? ', at the same time' : ''}`);
+    rows.push(...now.map((s) => ({ id: s.id, name: s.name, builds: cells(s.builders), checks: cells(s.testers) })));
+  }
+  const last = steps.length ? nodes.filter((n) => n.col === 'last' || (n.col === 'check' && !n.check.length)).map((n) => n.key) : [];
+  if (last.length) rows.push({ group: 'Last' }, { id: null, name: 'Everything together', builds: [], checks: cells(last) });
+  return { rows: rows.some((r) => r.builds?.length || r.checks?.length) ? rows : [] };
+}
+
 // ---- The files ----
 
 /** The drawing's own lock, held under another id than the quest's: no post, approval or pause waits for it. */

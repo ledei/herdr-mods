@@ -77,6 +77,13 @@ waiting: [{ name, line, to: { provider, model, effort }, post, why?, at, reason:
 designReady: null | { title, board, canvas, picture, question }
 ```
 
+Beside it, `selected.whoDoesWhat` is the drawing below as a table: made from the same facts by the same function, with the drawing's own words. No rows means that the plan names nobody. `{error}` when the plan cannot be read, or when the table cannot be made; the rest of the answer is there all the same.
+
+```
+rows: [{ group } | { id, name, builds: [cell], checks: [cell] }]   the last group is who looks at everything, with id null
+cell: { names: [name], maker, model, effort, waits: [sentence] }
+```
+
 ## The drawing of who does what
 `herdr-swarm diagram <swarm_id>` makes an Atelier canvas in `<quest folder>/drawing/` and prints where as JSON (`data.canvas`). Its one board plays when the canvas opens: a box for each line of the plan (side quests, steps, who builds, leads, checks and looks at all of it), what its agents run now (both, when two of one line run different things; what they ran last when all were ended; the plan's line when nobody of the line ever started), a switch that waits, and on a press how the agent stands and why it was chosen. It is something to read: nothing in it changes the quest.
 
