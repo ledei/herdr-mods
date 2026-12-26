@@ -3930,17 +3930,28 @@ export function createServer({
     for (const no of ['only_provider', 'abort']) if (args[no]) throw new Error(`Leave ${no} out with person_post: the agent they named switches when its turn ends.`);
     requireCoordinator(id, 'A switch the person asked for', 'ask @coordinator on the board instead.');
     const saved = withSwarmLock(appHome, id, () => {
+      const posts = readPosts(appHome, id);
+      const wordIn = (before, agents) => personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
+      // The person sees why their change was refused, once. What the coordinator can do right by itself is only its own answer.
+      const tell = ({ to, post }, reason) => {
+        const text = `@${name} was not switched to ${shown(to)}, which the person chose in #${post}: ${reason.replace(/\.$/, '')}. Nothing was changed, and #${post} can still be used.`;
+        if (!posts.some((p) => p.kind === 'system' && p.text === text)) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text, channel: 'system', kind: 'system' });
+      };
       let draft;
-      try { draft = draftOf(id, loadGatePlan(id).plan); } catch (e) { throw new Error(`@${name} was not switched: ${e.message} #${args.person_post} can still be used.`); }
+      try { draft = draftOf(id, loadGatePlan(id).plan); } catch (e) {
+        const { plan } = loadGatePlan(id);
+        const before = switchesFor(plan);
+        tell(wordIn(before, linesNow(plan.agents ?? {}, before)), e.message);
+        throw new Error(`@${name} was not switched: ${e.message} #${args.person_post} can still be used.`);
+      }
       const { plan } = draft;
       const { members } = readMembers(appHome, id);
-      const posts = readPosts(appHome, id);
       const lists = readLists(appHome, id, plan);
       const before = switchesFor(plan);
       const agents = linesNow(plan.agents ?? {}, before);
-      const word = personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
+      const word = wordIn(before, agents);
       const { line, to, post, why, anyone } = word;
-      const not = (reason) => { throw new Error(`@${name} was not switched: ${reason}. Nothing was changed, and #${post} can still be used.`); };
+      const not = (reason, { pick = false } = {}) => { if (!(pick && anyone)) tell(word, reason); throw new Error(`@${name} was not switched: ${reason}. Nothing was changed, and #${post} can still be used.`); };
       const there = Object.entries(members).filter(([n, m]) => m.status !== 'killed' && lineIn(agents, n) === line);
       if (!Object.hasOwn(agents, line) && !there.length) not('nobody in this quest has that name');
       const role = agents[line]?.role ?? there[0]?.[1].role;
@@ -3949,11 +3960,11 @@ export function createServer({
       const over = lineOver(plan, lists, line, role);
       if (!running.length && (over || (over === null && finished.length))) not(finished[0]?.reason ?? 'its steps are finished');
       const stop = quotaStop(plan)(to.provider, to.model);
-      if (stop) not(stop.text);
+      if (stop) not(stop.text, { pick: true });
       const changed = { ...plan, agents: { ...agents, [line]: { role, ...agents[line], ...to } } };
       for (const [n, m] of running.length ? running : [[line, { role }]]) {
         const clash = rivalClash(changed, members, { ...m, name: n, role: m.role, provider: to.provider, model: to.model === 'default' ? null : to.model }, { approved: !beforeApproval(plan) || Boolean(draft.now) });
-        if (clash) not(clash);
+        if (clash) not(clash, { pick: true });
       }
       const inPlan = draft.now && plan.agents?.[line];
       const reason = `${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${why ? `: ${why}` : ''}`;
@@ -3971,6 +3982,7 @@ export function createServer({
       });
       // An older failure was about the model it had.
       if (plan.agentFailures?.[line]) updatePlan(appHome, id, (p) => { delete p.agentFailures[line]; });
+      for (const { name: n, reason } of finished) tellNotSwitched(id, { name: n, reason, w: { to, post, line } });
       if (anyone) postDecision(id, { kind: 'made', what: `@${line} runs with ${shown(to)}`, why: String(args.reason ?? '').trim() || why || 'you let the coordinator pick', evidence: `#${post}, where you left the choice to the coordinator`, undo: 'choose again in the Quest panel' });
       const warning = sameModelNote(plan, line, to);
       // Nobody is at work for it, so no other post would say it.

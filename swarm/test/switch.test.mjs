@@ -1295,3 +1295,60 @@ test('job: the coordinator\'s own switch goes on as before', async () => {
   const r = await s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'quota' });
   assert.equal(r.switched.length, 1);
 });
+
+// ---- A change that is refused at once ----
+
+test('refused: a change that cannot be done is on the board with its reason, once, also when the coordinator tries it again', async () => {
+  const s = await quest();
+  await s.add('read', { workspace: 'reviewer' });
+  await s.post('read', 'I read it all');
+  const word = await s.choose('read', 'claude', 'haiku', 'medium');
+  const lines = () => s.posts().filter((p) => /^@read was not switched/.test(p.text));
+  for (let i = 0; i < 2; i++) await assert.rejects(s.call('swarm_switch', word), /finished/);
+  assert.equal(lines().length, 1);
+  assert.match(lines()[0].text, new RegExp(`^@read was not switched to claude haiku medium, which the person chose in #${word.person_post}: it said in #\\d+ that it is finished\\. Nothing was changed`));
+  assert.deepEqual([lines()[0].from, lines()[0].to, lines()[0].kind], ['coordinator', [], 'system']);
+  // A second one of the name is at work: that one is switched, and the board still says why the first is not.
+  await s.add('read-2', { workspace: 'reviewer' });
+  const r = await s.call('swarm_switch', word);
+  assert.deepEqual([r.switched.map((x) => x.name), r.skipped.map((x) => x.name)], [['read-2'], ['read']]);
+  assert.match(lines().at(-1).text, /finished\. Whoever starts for @read from now on gets it\.$/);
+  await assert.rejects(s.switch('nobody', 'claude', 'opus', 'high'), /nobody in this quest/);
+  assert.match(s.posts().at(-1).text, /^@nobody was not switched to claude opus high[^]*nobody in this quest has that name/);
+});
+
+test('refused: a model without quota is on the board, and not when the coordinator picked it itself', async () => {
+  const at = Date.now();
+  const s = await quest({}, { now: () => at });
+  await s.add('build');
+  fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': { codex: { installed: true, report: { status: 'ok', observedAt: at / 1000, windows: [{ id: 'week', short: 'w', long: 'week', percent: 100, resetsAt: at / 1000 + 86400 }] } } } }));
+  const last = () => s.posts().at(-1).text;
+  await assert.rejects(s.switch('build', 'codex', 'default', 'default'), /used up/);
+  assert.match(last(), /^@build was not switched to codex default default[^]*used up/);
+  const person_post = await s.say({ agent: 'build', maker: 'anyone' });
+  await assert.rejects(s.call('swarm_switch', { name: 'build', provider: 'codex', model: 'default', effort: 'default', person_post }), /used up/);
+  assert.match(last(), /switch @build: anyone/, 'it can pick another one');
+});
+
+test('refused: a call of the coordinator that is wrong is not on the board', async () => {
+  const s = await quest();
+  await s.add('build');
+  const old = await s.choose('build', 'claude', 'haiku', 'medium');
+  const word = await s.choose('build', 'codex', 'default', 'default');
+  const posts = s.posts().length;
+  await assert.rejects(s.call('swarm_switch', old), /newest message/);
+  await assert.rejects(s.call('swarm_switch', { ...word, model: 'gpt' }), /exactly what the person chose/);
+  await assert.rejects(s.call('swarm_switch', { ...word, person_post: 1 }), /not a post by the person/);
+  assert.equal(s.posts().length, posts);
+});
+
+test('refused: a plan file that is gone is on the board, and not for a call that is wrong', async () => {
+  const s = chats(await setup({}).start());
+  fs.rmSync(s.planFile);
+  const word = await s.choose('build', 'codex', 'gpt', 'high');
+  const posts = s.posts().length;
+  await assert.rejects(s.call('swarm_switch', { ...word, effort: 'low' }), /exactly what the person chose/);
+  assert.equal(s.posts().length, posts);
+  await assert.rejects(s.call('swarm_switch', word), /plan file[^]*can still be used/i);
+  assert.match(s.posts().at(-1).text, /^@build was not switched to codex gpt high[^]*plan file/i);
+});
