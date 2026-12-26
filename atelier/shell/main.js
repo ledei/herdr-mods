@@ -481,6 +481,7 @@ addEventListener('blur', () => { if (moreOpen) setMoreOpen(false); });
 function modeSwitch() {
   const play = tool === 'none';
   boards?.setPlaying(play, play ? playTarget() : null);
+  if (!play) press(null, 'release'); // a board that stops never says that its press ended
   if (!play && $('tb-ctx').contains(document.activeElement)) view.focus({ preventScroll: true }); // the Tweaks button goes
   capture?.setPlaying(play); // folds the tray, so Tweaks can have its place
   tweaks?.setPlaying(play);
@@ -839,6 +840,7 @@ popstrip.querySelector('button').onclick = () => post({ type: 'dock' });
 document.body.prepend(popstrip);
 window.__atelierMode = (mode) => {
   document.body.classList.toggle('popped', mode === 'popped');
+  lifting(); // the row at the top is lower when popped out
   const was = viewMode;
   viewMode = mode;
   if (full && was === 'full' && mode !== 'full') setTool('select'); // herdr left its full screen (its own Esc): Play full screen ends

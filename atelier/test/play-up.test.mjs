@@ -159,6 +159,29 @@ test("the board you play moves up", { skip: noChrome, timeout: 400000 }, async (
     await until(async () => (await r.at()).y < was.y - 20, "once it is up");
   });
 
+  await t.test("Stop while a press is held in the board: its release is never heard, and the next lift still comes", async (t) => {
+    const r = await rig(t);
+    const { was, now } = await r.lifted();
+    up(was, now, "it moves");
+    await r.v.mouse("mousePressed", 300, now.y + 150, { button: "left", clickCount: 1 });
+    await new Promise((q) => setTimeout(q, 200)); // the board's word reaches the shell
+    await r.v.ev(`document.querySelector('[data-tool="select"]').click()`);
+    await r.v.mouse("mouseReleased", 300, now.y + 150, { button: "left", clickCount: 1 });
+    same(await r.at(), was, "stopped: back");
+    await r.play();
+    same(await r.at(), now, "lifted again");
+  });
+
+  await t.test("popped out, the row at the top is lower, and the name stays under it", async (t) => {
+    const r = await rig(t, canvas(600));
+    const { now } = await r.lifted();
+    await r.v.ev(`__atelierMode("popped")`);
+    await r.still();
+    assert.equal(Math.round((await r.label()).y), 88);
+    await r.v.ev(`__atelierMode("panel")`);
+    same(await r.at(), now, "docked again");
+  });
+
   await t.test("an agent's move stays; Back goes to a place without the lift, and nothing is lifted again", async (t) => {
     const r = await rig(t);
     const { was, now } = await r.lifted();
