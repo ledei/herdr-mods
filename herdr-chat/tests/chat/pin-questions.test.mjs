@@ -825,3 +825,18 @@ test("pin questions: the list's scroll bar has room beside the fields", () => {
   const scroll = byId(open(chat([left("b")])), "pins-questions");
   assert.ok(scroll.pr >= 10, `pr ${scroll.pr}`);
 });
+
+// Every box between the card and its list must give way (min-height 0), or a low chat pushes it out of the card.
+const chain = (n, id) => (n.id === id ? [n] : n.kids.map((k) => chain(k, id)).find((c) => c.length)?.concat(n) ?? []);
+const gives = (card, id) => chain(card, id).reverse().slice(1).map((n) => n.min_h);
+
+test("pin questions: in a low chat, the poster and the pinned messages give way, as the questions do", async () => {
+  const pins = { poster: "# Goal\n- [ ] one", pins: [{ id: "p1", text: "note", author: "You", by: "you" }] };
+  const v = chat([left("b")], { pins });
+  const all0 = (c, id) => { const path = gives(c, id); assert.ok(path.length >= 3, `${id} is drawn`); assert.deepEqual(path, path.map(() => 0), id); };
+  all0(open(v), "pins-questions");
+  await press(v, "pins-seg-poster");
+  all0(card(v), "pins-poster-scroll");
+  await press(v, "pins-seg-messages");
+  all0(card(v), "pins-list");
+});

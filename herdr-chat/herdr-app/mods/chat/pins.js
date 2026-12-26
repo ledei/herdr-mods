@@ -430,10 +430,10 @@ export class PinCard {
     const body = p.poster.trim()
       ? v_flex().gap(1).children(rows.map((r) => this.line(t, r, marked.slice(r.line, r.last + 1).some(Boolean))))
       : div().text_color(t.dim).child("Nothing here yet. Press Edit to write the goal, what was decided and what comes next.");
-    const poster = div().id("pins-poster").rounded(12).bg(t.background).border_1().border_color(t.border).overflow_hidden()
+    const poster = div().id("pins-poster").flex().flex_col().min_h(0).flex_shrink_1().rounded(12).bg(t.background).border_1().border_color(t.border).overflow_hidden()
       .text_size(12.5).line_height("19px")
-      .child(scrolls("pins-poster-scroll", Math.max(120, this.h - 260), div().px(12).py(10).child(body)));
-    return v_flex().gap(12).child(poster).child(this.posterFoot(t, p, agent));
+      .child(scrolls("pins-poster-scroll", Math.max(120, this.h - 260), div().px(12).py(10).child(body), true));
+    return v_flex().gap(12).min_h(0).flex_shrink_1().child(poster).child(this.posterFoot(t, p, agent));
   }
 
   // One row's Markdown, markable unless a drag started in the chat. No raw HTML: lineMarkdown escapes it in a
@@ -508,7 +508,7 @@ export class PinCard {
         .child(div().id(`pins-go-${pin.id}`).text_size(12.5).line_height("19px").cursor_pointer().hover((s) => s.text_color(t.foreground))
           .tooltip("Scroll to this message").on_click((_e, cx) => this.v.revealMessage(pin, cx))
           .child(pin.text.length > 280 ? `${pin.text.slice(0, 279).trimEnd()}…` : pin.text));
-    })));
-    return v_flex().gap(10).child(list).child(div().text_size(11.5).text_color(t.dim).child("A click on a pin scrolls the chat to that message."));
+    })), true);
+    return v_flex().gap(10).min_h(0).flex_shrink_1().child(list).child(div().text_size(11.5).text_color(t.dim).child("A click on a pin scrolls the chat to that message."));
   }
 }
