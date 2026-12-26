@@ -1,5 +1,6 @@
 // Pure view-state derivation for the Lo-fi Quest Studio GPUI mod.
 // Zero GPUI/Herdr imports so every layout, wire, progress, and failover edge case is unit-tested in Node.
+import { soundRecord, stepRows } from "./step-list.js";
 
 export const STAGE_W = 490;
 export const STAGE_H = 294;
@@ -108,6 +109,23 @@ export function stepOwners(text) {
     if (owner) owners[id] = owner[1].replace(/[`*@]/g, "").trim().toLowerCase();
   }
   return owners;
+}
+
+/**
+ * The full name of each step of a plan's markdown file, by the step's number (the engine and its record cut a name at its
+ * first colon). Read as stepOwners does; the first heading of a number wins, and a last line without an end may be half
+ * written.
+ */
+export function stepTitles(text) {
+  const titles = {};
+  let fence = null;
+  for (const line of String(text ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n").slice(0, -1)) {
+    const mark = /^\s*(```|~~~)/.exec(line)?.[1];
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; continue; }
+    const head = !fence && /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*?)\s*$/i.exec(line);
+    if (head) titles[head[1]] ??= head[2];
+  }
+  return titles;
 }
 
 /** Markdown for a quest with no plan file: its goal, then each worker's brief. Empty string when it has neither. */
@@ -294,31 +312,44 @@ function recordedDone(selected, id, builds) {
 
 /**
  * The newest test result about a plan step, from whichever tester: `pass` true, false or null (none yet), and `noAt`, the
- * number of the post that failed it. A result
- * that names no step counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a
- * pass back (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed
- * is not put in doubt by an INCONCLUSIVE, and from somebody whose results are saved only a saved pass counts.
+ * number of the post that failed it; for the step list also `unclear`, the test could not be done and no
+ * fault was found since the step was last handed in, and `passAt`, the number of the pass. A result that names no step
+ * counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a pass back
+ * (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed is not put in doubt by an INCONCLUSIVE, and from somebody whose results are saved only a saved pass counts.
  */
 function stepResult(posts, members, id, builders, testers) {
-  let pass = null, wholeNo = false, noAt;
+  let pass = null, wholeNo = false, noAt, passAt;
+  let stepSaid, wholeSaid, stepFault = false, wholeFault = false; // only for `unclear`
   const saves = new Set(), passed = new Set();
   for (const p of posts) {
     const from = p?.from;
     const said = p && resultOf(p);
+    if (p?.kind === "done" && builders.includes(from) && !isReader(members[from]) && handsIn(p.text, id)) stepFault = wholeFault = false;
     if (!said || builders.includes(from) || !isTester(members[from])) continue;
     const yes = said.result === "VERIFIED", saved = Boolean(p.verdict?.result), own = testers.includes(from);
     if (saved) saves.add(from);
     if (yes && saves.has(from) && !saved) continue;
     if (said.result === "INCONCLUSIVE" && passed.has(p.verdict?.commit)) continue;
-    if (said.step === "whole") { if (own) { wholeNo = !yes; if (!yes) noAt = p.seq; } continue; }
+    if (said.step === "whole") {
+      if (own) { wholeNo = !yes; wholeSaid = said.result; if (!yes) noAt = p.seq; if (said.result !== "INCONCLUSIVE") wholeFault = !yes; }
+      continue;
+    }
     if (said.step === null ? !own : String(said.step) !== String(id)) continue;
     pass = yes;
     wholeNo = false;
-    if (!yes) noAt = p.seq;
+    stepSaid = said.result;
+    if (yes) { passAt = p.seq; wholeFault = false; } else noAt = p.seq;
+    if (said.result !== "INCONCLUSIVE") stepFault = !yes;
     if (yes && p.verdict?.commit) passed.add(p.verdict.commit);
   }
   const now = wholeNo ? false : pass;
-  return { pass: now, noAt: now === false ? noAt : undefined };
+  return { pass: now, noAt: now === false ? noAt : undefined, unclear: now === false && (wholeNo ? wholeSaid : stepSaid) === "INCONCLUSIVE" && !stepFault && !wholeFault, passAt };
+}
+
+/** Whether a builder's done post can be about step `id`: it names that step, or none. */
+function handsIn(text, id) {
+  const named = (String(text ?? "").match(/\bsteps? +\d\w*(?:(?:,| and|, and) +\d\w*)*/gi) ?? []).flatMap((x) => x.match(/\d\w*/g));
+  return !named.length || named.includes(String(id));
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -549,6 +580,7 @@ export function deriveProgress(selected, workerNodes = []) {
   return progress;
 }
 const PROGRESS = new WeakMap();
+const FACTS_BY = new WeakMap(); // steps -> what only the step list needs of each, beside its status (factsOf)
 function workOutProgress(selected, workerNodes) {
   const rawTasks = selected?.plan?.tasks;
   // tasks may be an array or a map of id -> task | title.
@@ -568,11 +600,11 @@ function workOutProgress(selected, workerNodes) {
   };
   const cantGoOn = (name) => Boolean(members[name] && troubleOf(selected, name, members[name]));
   let steps;
-  let extra;
+  let extra, facts;
   let busy = workerNodes.some((w) => !w.isCoordinator && atWork(members[w.name]));
   const failedOf = (name) => Boolean(members[name]) && notPassed(posts, name, members[name]);
   const planSteps = Array.isArray(selected?.planSteps) ? selected.planSteps : [];
-  if (planSteps.length) ({ steps, extra, busy } = planStepProgress(selected, planSteps));
+  if (planSteps.length) ({ steps, extra, busy, facts } = planStepProgress(selected, planSteps));
   else if (tasks.length) {
     steps = tasks.map((t, i) => {
       if (typeof t === "string") {
@@ -616,11 +648,31 @@ function workOutProgress(selected, workerNodes) {
     }));
   }
 
+  FACTS_BY.set(steps, facts ?? factsOf(selected, steps, tasks));
   const totalCount = steps.length;
   const doneCount = steps.filter((s) => s.status === "done").length;
   const workingCount = steps.filter((s) => s.status === "working").length;
   const pct = totalCount === 0 ? 0 : Math.round(((doneCount + workingCount * 0.35) / totalCount) * 100);
   return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct), busy, ...(extra ? { extra } : {}) };
+}
+
+/** The posts to find results in: also what a tester without a step said before the posts the panel gets. */
+const resultPosts = (selected, posts) => [...(Array.isArray(selected?.earlierDone) ? selected.earlierDone : []), ...posts].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
+
+/**
+ * What only the step list needs of a step: { builds, pass (true, false, null: no result yet), unclear, passAt, tested,
+ * done (its agents that are finished), handedIn, stop }. Here for a quest without a plan file, or for its agents when it has
+ * no steps either. The plan does not say who tests what: a result has to name the step, unless only one of them builds.
+ */
+function factsOf(selected, steps, tasks) {
+  const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
+  const said = resultPosts(selected, [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])]);
+  const builds = steps.map((s, i) => stepTeam(selected ?? {}, String(i + 1), s.owner ? [s.owner] : []).builds);
+  const testers = builds.filter(Boolean).length === 1 ? Object.keys(members).filter((n) => isChecker(members[n])) : [];
+  return steps.map((s, i) => {
+    const result = stepResult(said, members, tasks.length ? i + 1 : null, builds[i] ? [s.owner] : [], builds[i] ? testers : [s.owner]);
+    return { ...result, builds: builds[i], tested: tasks[i]?.status === "done" || !builds[i] || result.pass === true, done: [], handedIn: false, stop: null };
+  });
 }
 
 /**
@@ -640,8 +692,7 @@ function workOutProgress(selected, workerNodes) {
 function planStepProgress(selected, planSteps) {
   const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
   const posts = [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])];
-  // For results, also what a tester without a step said before the posts the panel gets.
-  const said = [...(Array.isArray(selected?.earlierDone) ? selected.earlierDone : []), ...posts].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
+  const said = resultPosts(selected, posts);
   // At work, and nothing handed in since the last brief or the failed check: what was handed in before is not this work.
   const again = (name, m, live, noAt) => {
     const from = Math.max(...[m.briefSeq, noAt].filter(Number.isFinite));
@@ -686,11 +737,12 @@ function planStepProgress(selected, planSteps) {
     });
   };
   let busy = false;
+  const facts = [];
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
     const names = workers.filter((w) => members[w]);
     const testers = names.filter((w) => isChecker(members[w])), builders = names.filter((w) => !isChecker(members[w]));
-    const { pass, noAt } = stepResult(said, members, s.id ?? i + 1, builders, testers);
+    const result = stepResult(said, members, s.id ?? i + 1, builders, testers), { pass, noAt } = result;
     const states = names.map((w) => stateOf(w, builders.includes(w) ? noAt : undefined));
     busy ||= states.some((x) => x.atWork);
     const { builds, finishes } = stepTeam(selected, String(s.id ?? i + 1), workers);
@@ -702,11 +754,14 @@ function planStepProgress(selected, planSteps) {
           : (recorded === null ? pass === true || (pass === null && !unchecked && states.some((x, j) => x.done && finishes(names[j]))) : recorded && pass !== false) ? "done"
             : states.some((x) => x.trouble) ? "blocked"
               : "pending";
-    const stopHolds = (which) => {
+    const holding = (which) => {
       const stop = stops.findLast((p) => String(p.decision.step) === which);
-      return Boolean(stop) && !takenUp(stop.seq, s.id ?? i + 1, names, builders);
+      return stop && !takenUp(stop.seq, s.id ?? i + 1, names, builders) ? [stop] : [];
     };
-    const status = stopHolds(String(s.id ?? i + 1)) || (was !== "done" && stopHolds("whole")) ? "stopped" : was;
+    const stop = [...holding(String(s.id ?? i + 1)), ...(was !== "done" ? holding("whole") : [])].sort((a, b) => a.seq - b.seq).at(-1);
+    const status = stop ? "stopped" : was;
+    const done = names.filter((w, j) => states[j].done), own = builders.filter((w) => !isReader(members[w]));
+    facts.push({ ...result, builds, tested: !builds || pass === true, done, handedIn: own.length > 0 && own.every((w) => done.includes(w)), stop: stop ? { why: stop.decision.why ?? "" } : null });
     const via = status === "done" && recorded === null && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
     const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
     // Held by its check alone: it failed, or the work is handed in and none came. In an older quest that holds nobody.
@@ -716,11 +771,75 @@ function planStepProgress(selected, planSteps) {
   });
   const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
   const others = Object.keys(members).filter((n) => !inStep.has(n));
-  if (!others.length) return { steps, busy };
+  if (!others.length) return { steps, busy, facts };
   const states = others.map((n) => stateOf(n)).filter(Boolean);
+  facts.others = others.filter((n) => members[n]).map((name, j) => ({ name, running: states[j].working || states[j].blocked }));
   const running = states.filter((x) => x.working || x.blocked).length;
-  return { steps, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
+  return { steps, facts, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
 }
+
+/** What an agent does now, for the step list. */
+function doingNow(selected, name, m) {
+  if (isGone(m)) return "left";
+  const now = normalizeStatus(m);
+  if (!isClosed(m) && (m.dialog || (now === "blocked" && (m.live?.status || m.status) !== "error"))) return "asks";
+  if (now === "rate_limited") return "quota";
+  if (!isClosed(m) && (m.live?.status || m.status) === "error") return "error"; // its run ended; it has no question on its screen
+  return troubleOf(selected, name, m) ?? (isClosed(m) ? "left" : now === "working" ? "works" : "rests");
+}
+
+/**
+ * Whether a passed step stays done although the progress says blocked: one of its agents ran out of quota or crashed, after
+ * the pass and without a new brief. A pass without a number is older than every post the panel gets.
+ */
+function staysDone(selected, step, { pass, passAt }, names, people) {
+  if (step.status !== "blocked" || pass !== true || names.some((n) => ["works", "asks"].includes(people[n]?.state))) return false;
+  const at = passAt ?? selected.posts?.[0]?.seq ?? Infinity;
+  return names.every((n) => ["rests", "left"].includes(people[n]?.state) || !(selected.members[n].briefSeq > at));
+}
+
+/** The step list (step-list.js), the same for the panel and the pill. It is kept with the progress it was made from. */
+function stepList(selected, workerNodes) {
+  const progress = deriveProgress(selected, workerNodes);
+  if (LISTS.has(progress)) return LISTS.get(progress);
+  const plan = selected.plan ?? {}, members = selected.members && typeof selected.members === "object" ? selected.members : {};
+  const posts = [...(Array.isArray(selected.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected.posts) ? selected.posts : [])];
+  const people = {};
+  for (const [name, m] of Object.entries(members)) {
+    if (!m) continue;
+    const state = doingNow(selected, name, m);
+    people[name] = state === "asks" ? { state, asks: m.dialog?.title ?? "", terminal: m.terminal ?? null, chatId: m.chatId ?? null, provider: m.provider ?? "claude" } : { state };
+  }
+  const stops = {};
+  for (const p of posts) if (p?.decision?.kind === "stopped") stops[p.decision.step] = { ts: p.ts, why: p.decision.why ?? "" };
+  const planned = Array.isArray(selected.planSteps) ? selected.planSteps : [], facts = FACTS_BY.get(progress.steps);
+  const fromTasks = !planned.length && progress.steps.length > 0 && !/^worker-/.test(progress.steps[0].id);
+  const does = (m) => (isChecker(m) ? "checker" : isReader(m) ? "reader" : "builder");
+  const steps = plan.sideQuests && !planned.length ? [] : progress.steps.map((s, i) => {
+    const id = String(planned[i]?.id ?? i + 1), names = (planned[i]?.workers ?? [s.owner]).filter((n) => members[n]), fact = facts[i];
+    const status = staysDone(selected, s, fact, names, people) ? "done" : s.status;
+    return {
+      id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status, failed: Boolean(s.failed) || fact.pass === false, unclear: fact.unclear, handedIn: Boolean(s.handedIn) || fact.handedIn,
+      tested: fact.tested, builds: fact.builds, stop: fact.stop, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]), done: fact.done.includes(name), challenger: /^challenger\b/i.test(members[name].role ?? "") })),
+    };
+  });
+  const sound = Boolean(plan.sideQuests) && soundRecord(selected.record);
+  // Who has a part of a side quest's step is no fix work, and whose run ended with an error is not running.
+  const inPart = new Set(sound ? selected.record.tasks.flatMap((t) => Object.values(t.lanes).map((l) => l.agent)) : []), others = (facts.others ?? []).filter((x) => !inPart.has(x.name));
+  const list = stepRows({
+    is: !plan.sideQuests || sound ? "ok" : selected.recordRead ? "bad" : "unread",
+    record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops,
+    paused: selected.hallView?.paused ?? null,
+    pausedQuests: Object.fromEntries((selected.hallView?.sideQuests ?? []).filter((q) => q?.paused).map((q) => [q.id, q.paused])),
+    // Not from earlierPosts: that has a worker's question without the answer somebody else gave it.
+    asks: openAsks([...(Array.isArray(selected.openQuestions) ? selected.openQuestions : []), ...(Array.isArray(selected.posts) ? selected.posts : [])])
+      .map((q) => ({ seq: q.seq, what: q.decision.what ?? "", holds: Boolean(q.decision.reopens || q.decision.adds || q.decision.finish_line), quest: q.decision.reopens?.quest ?? null })),
+    extra: others.length ? { label: progress.extra.label, total: others.length, running: others.filter((x) => x.running && people[x.name].state !== "error").length } : null, numbered: planned.length > 0 || fromTasks || Boolean(plan.sideQuests), live: !selected.readOnly && !questEnded(members),
+  });
+  LISTS.set(progress, list);
+  return list;
+}
+const LISTS = new WeakMap();
 
 const beforeApprovalStage = (plan) => ["summons", "archive", "council"].includes(plan?.stage);
 
@@ -806,7 +925,8 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
       canApprove: Boolean(coordTerm) && chatTerminals.includes(coordTerm),
     };
   }
-  if (!totalCount) return null;
+  const list = stepList(selected, workerNodes);
+  if (!totalCount && !list.groups.length) return null;
   const allShownDone = steps.every((s) => s.status === "done" || s.status === "stopped");
   const viaReview = steps.some((s) => s.via === "review");
   // At the Keep the coordinator has handed in the report, so a step a reviewer finished counts as done.
@@ -825,6 +945,9 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
     ...(selected.planSteps?.length ? { fromPlan: true } : {}),
+    list,
+    // Whether the pill draws its bar from the list: a quest at work. Before, after and at its end it says what it always said.
+    ...(!atKeep && !beforeApprovalStage(selected.plan) && !questEnded(selected.members) && !(planDone && typeof selected.plan?.stage !== "string") ? { bar: true } : {}),
   };
 }
 
@@ -915,6 +1038,16 @@ export function classifyPost(post) {
   return { tag: "post", color: "#94a3b8" };
 }
 
+/**
+ * The questions still waiting for the person: what decisionsOf calls open. Not answered, and no newer question stands for it
+ * (another `adds`, or another `reopen` of the same side quest).
+ */
+function openAsks(list) {
+  const standsFor = (n, q) => n.seq > q.seq && Boolean((n.decision.adds && q.decision.adds) || (n.decision.reopens && n.decision.reopens.quest === q.decision.reopens?.quest));
+  const asks = new Map(list.filter((p) => p?.decision?.kind === "ask").map((p) => [p.seq, p])), answered = new Set(list.filter((p) => p?.decision?.kind === "answered").map((p) => p.decision.answers));
+  return [...asks.values()].filter((q) => !answered.has(q.seq) && ![...asks.values()].some((p) => standsFor(p, q)));
+}
+
 /** `open`: questions still waiting that are older than `posts`, as the snapshot sends them beside it. */
 export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), open = []) {
   const list = [...(Array.isArray(open) ? open : []), ...(Array.isArray(posts) ? posts : [])];
@@ -923,11 +1056,8 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), o
     : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
   // Oldest first (like the Atelier board), the worker's one-off brief left out.
   const rows = filtered.filter((p) => (p.kind || "message") !== "brief");
-  // A question still waiting for the person stays, however much was written after it. Open is what decisionsOf says:
-  // not answered, and no newer question stands for it (another `adds`, or another `reopen` of the same side quest).
-  const standsFor = (n, q) => n.seq > q.seq && Boolean((n.decision.adds && q.decision.adds) || (n.decision.reopens && n.decision.reopens.quest === q.decision.reopens?.quest));
-  const waits = (q) => q.decision?.kind === "ask" && !list.some((p) => (p.decision?.kind === "answered" && p.decision.answers === q.seq)
-    || (p.decision?.kind === "ask" && standsFor(p, q)));
+  // A question still waiting for the person stays, however much was written after it.
+  const open_ = new Set(openAsks(list).map((q) => q.seq)), waits = (p) => p.decision?.kind === "ask" && open_.has(p.seq);
   return [...rows.slice(0, -60).filter(waits), ...rows.slice(-60)].map((p) => {
     const cls = read(p, "class", classifyPost);
     // The person says yes to a question, so it is never cut, and it keeps its lines.
@@ -970,6 +1100,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
       emptyBays: STUDIO_BAYS.workers,
       overflowCount: 0,
       progress: { steps: [], doneCount: 0, totalCount: 0, workingCount: 0, pct: 0 },
+      list: stepRows({}),
       wires: [],
       posts: [],
       focused: null,
@@ -1055,6 +1186,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     hallNodes,
     now: nowLine(progress, hallNodes, questEnded(selected.members)),
     progress,
+    list: stepList(selected, bays.workers),
     wires,
     posts,
     focused,

@@ -5,14 +5,16 @@ import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
 import { renderTabs, tabCount } from "./tabs-view.js";
 import { pickerModel, withExistingSnapshots } from "./designs-view.js";
+import * as base from "gpui-base";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
   notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, stepOwners, wrapUpHidden, wrapUpLines, wrapUpSeen,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, stepOwners, stepTitles, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
+import { drawSteps } from "./step-list.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
 import { houses, sideView, screens, pauseControl } from "./side-view.js";
 import { tabRow, mapScreens, pauseLine, lineButton } from "./side-panel.js";
@@ -65,8 +67,11 @@ function hexAlpha(hex, a) {
 const NOT_CLOSED = "swarm.notclosed";
 const FRESH_MS = 90000; // a post older than this is no news, and the planning it was part of is over
 
-const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24", stopped: "#71717a" };
-function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
+// The parts of the PLAN button's bar, by the step's mark in the list.
+const STEP_COLORS = { done: "#34d399", now: "#60a5fa", rest: "#60a5fa", ask: "#fbbf24", off: "#fbbf24", stop: "#71717a" };
+const stepColor = (mark) => STEP_COLORS[mark] || "#2a3042";
+/** The window's height in points. */
+const windowHeight = () => { try { return globalThis.window.viewport_size().height / (settings()?.zoom || 1); } catch { return 800; } };
 function activeSpaceCwd() {
   try {
     const sp = spaces().find((s) => s.active);
@@ -92,6 +97,9 @@ function activeCoordinatorInfo() {
   }
 }
 
+/** The feed opens at its bottom, so what still waits for the person is drawn last; `st.posts` stays in post order. */
+const feedRows = (posts) => [...posts.filter((r) => !r.waits), ...posts.filter((r) => r.waits)];
+
 export default class SwarmStudio extends View {
   init(_props, cx) {
     this.snapshot = null;
@@ -103,12 +111,13 @@ export default class SwarmStudio extends View {
     this.designsFor = null;
     this.designSel = null; // slug of the design open in the Plan tab; null is the plan
     this.docMenuOpen = false;
-    this.stepFacts = new Map(); // per quest: what syncStepFacts read, { owners, record, turns }
+    this.stepFacts = new Map(); // per quest: what syncStepFacts read, { plan: { owners, titles }, record, turns }
     this.factsTurn = 0;
     this.replayMode = "live"; // "live" | "brief" | "talk"
     this.filter = "all";
     this.focusedMember = null;
     this.stepsOpen = false;
+    this.stepFolds = {}; // per quest: the groups of the step list the person opened or closed
     this.agentMenuOpen = false;
     this.swarmMenuOpen = false;
     this.showOlderSwarms = false;
@@ -466,25 +475,26 @@ export default class SwarmStudio extends View {
 
   /** What is known of this quest's files goes on a new snapshot; null: not read yet, and then no step is done by it. */
   addStepFacts(sel) {
-    if (!sel?.planSteps?.length) return;
-    const { owners = this.planFilePath(sel.plan) ? null : undefined, record = null } = this.stepFacts.get(sel.swarmId) ?? {};
-    Object.assign(sel, { owners, record });
+    if (!sel?.planSteps?.length && !sel?.plan?.sideQuests) return;
+    const { plan, record = null, turns } = this.stepFacts.get(sel.swarmId) ?? {};
+    // `recordRead` tells a record that could not be read from one that has not been read yet.
+    Object.assign(sel, { owners: plan ? plan.owners : this.planFilePath(sel.plan) ? null : undefined, titles: plan?.titles, record, recordRead: turns?.record !== undefined });
   }
 
   /**
-   * Reads what the engine's snapshot leaves out of a step: its owner in the plan file, and with side quests the engine's
-   * record of it. Runs from the poll and holds nothing up; a change is shown and published when it comes. An answer older
-   * than the last one is dropped. A plan text without every step the engine lists is not read, or half written: the last
-   * good owners stay.
+   * Reads what the engine's snapshot leaves out of a step: its owner and full name in the plan file, and with side quests
+   * the engine's record of it, which does not wait for the plan file. Runs from the poll and holds nothing up; a change is
+   * shown and published when it comes. An answer older than the last one is dropped. A plan text without every step the
+   * engine lists is not read, or half written: the last good owners and names stay.
    */
   syncStepFacts(sel, publish, cx) {
-    if (!sel?.planSteps?.length) return;
+    if (!sel?.planSteps?.length && !sel?.plan?.sideQuests) return;
     const id = sel.swarmId, turn = ++this.factsTurn;
     const read = (name, file, parse, unread) => {
       const take = (value) => {
         const known = this.stepFacts.get(id) ?? {};
         if (turn < (known.turns?.[name] ?? 0)) return;
-        const same = JSON.stringify(known[name]) === JSON.stringify(value);
+        const same = known.turns?.[name] !== undefined && JSON.stringify(known[name]) === JSON.stringify(value);
         this.stepFacts.set(id, { ...known, [name]: value, turns: { ...known.turns, [name]: turn } });
         const now = this.snapshot?.selected;
         if (same || now?.swarmId !== id) return;
@@ -496,13 +506,13 @@ export default class SwarmStudio extends View {
       };
       readTextFile(file).then((text) => (text == null ? unread() : parse(text))).catch(unread).then(take).catch((e) => log.error("step-facts", e));
     };
-    const plan = this.planFilePath(sel.plan);
-    const lastOwners = () => this.stepFacts.get(id)?.owners ?? null;
-    const ownersIn = (text) => {
+    const plan = sel.planSteps?.length ? this.planFilePath(sel.plan) : null;
+    const lastGood = () => this.stepFacts.get(id)?.plan ?? null;
+    const factsIn = (text) => {
       const owners = stepOwners(text);
-      return sel.planSteps.every((s) => Object.hasOwn(owners, String(s.id))) ? owners : lastOwners();
+      return sel.planSteps.every((s) => Object.hasOwn(owners, String(s.id))) ? { owners, titles: stepTitles(text) } : lastGood();
     };
-    if (plan) read("owners", plan, ownersIn, lastOwners);
+    if (plan) read("plan", plan, factsIn, lastGood);
     if (sel.plan.sideQuests) read("record", `${appHome()}/data/herdr-swarm/${id}/side-quests.json`, JSON.parse, () => null);
   }
 
@@ -1523,7 +1533,7 @@ export default class SwarmStudio extends View {
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
       .when(Boolean(pause.bar), (el) => el.child(pause.bar))
       .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
-      .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
+      .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p)));
 
     const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#1c120b")
       .children(houseEls(L, { rooms, writing: this.writing, reduced: this.reduceMotion }))
@@ -1679,49 +1689,55 @@ export default class SwarmStudio extends View {
         .on_scroll_wheel((_e, cx) => { if (this.planNote) { this.planNote = false; cx.notify(); } }).child(content));
   }
 
-  renderPlanPopover(st, p, progress) {
-    const pr = progress;
-    const rows = pr.steps.length
-      ? pr.steps.map((step, i) => {
-          const col = stepColor(step.status, p);
-          const owner = step.owner ? st.allNodes.find((n) => n.name === step.owner) : null;
-          const label = step.status === "done" ? "Done" : step.status === "working" ? "In progress" : step.status === "blocked" ? "Needs attention" : step.status === "stopped" ? "Stopped" : "Waiting";
-          const mark = div().w(20).h(20).flex_none().rounded_full().flex().items_center().justify_center()
-            .bg(step.status === "pending" ? p.bg : hexAlpha(col, 0.18)).border_1().border_color(step.status === "pending" ? hexAlpha(p.border, 0.9) : hexAlpha(col, 0.6))
-            .text_size(11).font_semibold().text_color(col)
-            .child(step.status === "done" ? "✓" : step.status === "blocked" ? "!" : step.status === "working" ? "●" : step.status === "stopped" ? "–" : String(i + 1));
-          return h_flex().id(`step-${step.id}`).w_full().px(10).py(8).gap(10).items_center().rounded(10)
-            .bg(step.status === "working" ? hexAlpha(col, 0.08) : p.bg).border_1().border_color(step.status === "working" ? hexAlpha(col, 0.3) : hexAlpha(p.border, 0.7))
-            .child(mark)
-            .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(div().text_size(12.5).font_medium().text_color(step.status === "done" || step.status === "stopped" ? p.muted : p.fg).child(step.title))
-              .child(div().text_size(11).text_color(step.status === "stopped" ? p.muted : col === "#2a3042" ? p.dim : col).child(label)))
-            .when(Boolean(owner), (el) => el.child(h_flex().gap(5).items_center().px(7).py(3).rounded(8).bg(hexAlpha(owner.providerMeta.color, 0.12))
-              .child(image(`mods/swarm/assets/icons/${owner.providerMeta.id}.svg`).size(12).flex_none())
-              .child(div().text_size(11).text_color(owner.providerMeta.color).child(owner.displayName))))
-            .when(Boolean(step.owner && !owner), (el) => el.child(div().text_size(11).text_color(p.muted).child(`@${step.owner}`)));
-        })
-      : [div().px(8).py(6).text_size(11.5).text_color(p.muted).child("No steps recorded yet. Spawn workers or post a plan to track progress.")];
-    const allDone = pr.doneCount === pr.totalCount && pr.totalCount > 0;
-    // A one-line board in the hall bar: click opens the full plan as a popover anchored to it.
+  /** The button for an action of the step list (bar, pause or side quest). */
+  stepAction(st, action) {
+    if (action.kind === "resume") {
+      const label = `Resume ${action.name ?? ""}`.trim(), off = this.busyAction === label;
+      return { label: off ? "Resuming…" : action.many ? label : "Resume", says: label, off, press: (cx) => this.pauseQuest(["resume", st.swarmId, ...(action.quest ? [action.quest] : []), "--seen", action.by], label, cx) };
+    }
+    const press = (cx) => {
+      this.stepsOpen = false;
+      // A question of the quest is answered at its post, which the feed keeps for as long as it waits.
+      if (action.kind === "question") {
+        this.setFilter("all");
+        this.expandedPosts.add(action.seq);
+        if (isHidden(this.chatBoxes, st.swarmId)) this.toggleChat(st, cx);
+        const { posts } = this.viewState(), at = feedRows(posts).findIndex((p) => p.seq === action.seq);
+        this.feedKey = `${st.swarmId}|${this.filter}|${posts.at(-1)?.seq ?? 0}`; // the follow must not jump past it to the end
+        if (at >= 0) { try { this.feedScroll.scroll_to_item(at); } catch {} }
+      } else this.openMemberChat(action, cx);
+      this.paint(cx);
+    };
+    return { label: "Answer", says: action.kind === "chat" ? `Answer ${action.name} in its chat` : "Answer the question in the feed", off: false, press };
+  }
+
+  renderPlanPopover(st, p) {
+    const { list } = st, marks = list.groups.flatMap((g) => g.rows).map((r) => r.mark);
+    const allDone = list.total > 0 && list.done === list.total;
+    // A one-line board in the hall bar: click opens the step list as a popover anchored to it.
     const trigger = h_flex().id("back-wall-board").w_full().h(16).px(6).gap(5).items_center().rounded(5).cursor_pointer()
       .bg("#12151fee").border_1().border_color(this.stepsOpen ? p.accent : "#384152")
       .hover((h) => h.border_color(p.accent))
       .child(div().flex_none().text_size(9.5).font_semibold().text_color("#cbd5e1").child("PLAN \u25be"))
-      .child(h_flex().flex_1().h(4).gap(1)
-        .children((pr.steps.length ? pr.steps : [{ status: "pending" }]).map((stp, i) =>
-          div().id(`seg-${i}`).flex_1().h_full().rounded(2).bg(stepColor(stp.status, p)))))
-      .child(div().flex_none().text_size(9.5).font_semibold().text_color(allDone ? "#34d399" : "#cbd5e1").child(pr.totalCount ? `${pr.doneCount}/${pr.totalCount}` : "0/0"));
-    const card = v_flex().id("steps-drawer").w(300).p(10).gap(8).rounded(12).bg(p.surface).border_1().border_color(hexAlpha(p.border, 0.9)).shadow_lg()
-      .child(h_flex().items_center().gap(8)
-        .child(div().text_size(13).font_semibold().text_color(p.fg).child("Plan"))
-        .child(div().text_size(11.5).text_color(p.dim).child(pr.totalCount ? `${pr.doneCount} of ${pr.totalCount} done \u00b7 ${pr.pct}%` : "no steps yet")))
-      .child(h_flex().w_full().h(5).gap(2)
-        .children((pr.steps.length ? pr.steps : [{ status: "pending" }]).map((stp, i) => div().id(`dseg-${i}`).flex_1().h_full().rounded(2).bg(stepColor(stp.status, p)))))
-      .children(rows);
+      .child(h_flex().flex_1().h(4).gap(marks.length > 20 ? 0 : 1)
+        .children((marks.length ? marks : ["todo"]).map((mark, i) => div().id(`seg-${i}`).flex_1().h_full().rounded(marks.length > 20 ? 0 : 2).bg(stepColor(mark)))))
+      .when(Boolean(list.total), (el) => el.child(div().flex_none().text_size(9.5).font_semibold().text_color(allDone ? "#34d399" : "#cbd5e1").child(`${list.done}/${list.total}`)));
     return Popover.new("plan-popover").anchor("top_right").open(this.stepsOpen)
       .on_open_change((open, cx) => { this.stepsOpen = open; cx.notify(); })
-      .trigger(trigger).content(card);
+      .trigger(trigger).content(this.stepsOpen ? this.renderStepList(st, p) : div());
+  }
+
+  /** The open step list. Made only while it is open: a long one costs time in every draw. */
+  renderStepList(st, p) {
+    const t = theme();
+    return div().id("steps-drawer").w(Math.min(340, Math.round(this.widthPt) - 16)).rounded(8).overflow_hidden().bg(p.surface).border_1().border_color(p.border).shadow_lg()
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+      .child(drawSteps({ div, h_flex, v_flex, svg, Button: base.Button, Scrollbar: base.Scrollbar }, {
+        t: { background: p.bg, popover: p.surface, raised: p.raised, border: p.border, foreground: p.fg, muted: p.muted, dim: p.dim, accent: p.accent, solid: p.solid, solid_foreground: p.solidFg, done: t.done ?? "#34d399", blocked: t.blocked ?? "#f87171" },
+        icons: "mods/swarm", list: st.list, title: null, now: Date.now(), maxH: Math.max(160, Math.min(680, windowHeight() - 240)),
+        folds: (this.stepFolds[st.swarmId] ??= {}), redraw: (cx) => cx.notify(),
+        actionOf: (action) => this.stepAction(st, action), error: this.pauseError?.swarmId === st.swarmId ? this.pauseError.text : null,
+      }));
   }
 
   renderSpawnDrawer(st, p) {
@@ -1798,7 +1814,7 @@ export default class SwarmStudio extends View {
     const picker = Popover.new("agent-menu-popover").anchor("top_left").open(this.agentMenuOpen)
       .on_open_change((open, cx) => { this.agentMenuOpen = open; cx.notify(); })
       .trigger(trigger).content(menu);
-    const planChip = chip("toggle-steps", `Plan ${st.progress.doneCount}/${st.progress.totalCount} steps`, this.stepsOpen, "#34d399", (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); });
+    const planChip = chip("toggle-steps", st.list.total ? `Plan ${st.list.done}/${st.list.total} steps` : "Plan", this.stepsOpen, "#34d399", (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); });
     const talkTint = st.allNodes.find((n) => n.name === this.chip)?.providerMeta.color || p.accent;
     const talkChip = h_flex().id("talking-with").h(24).pl(9).pr(6).gap(5).items_center().rounded(12).cursor_pointer()
       .bg(hexAlpha(talkTint, 0.14)).border_1().border_color(hexAlpha(talkTint, 0.4)).text_size(11).font_medium().text_color(talkTint)
@@ -2004,8 +2020,7 @@ export default class SwarmStudio extends View {
 
   renderBoardFeed(st, p) {
     const newest = st.posts[st.posts.length - 1];
-    // The feed opens at its bottom, so what still waits for the person is drawn last; `st.posts` stays in post order.
-    const rows = [...st.posts.filter((r) => !r.waits), ...st.posts.filter((r) => r.waits)];
+    const rows = feedRows(st.posts);
     const CLIP = 320;
     const items = rows.length
       ? rows.map((post, i) => {
