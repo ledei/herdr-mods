@@ -9,7 +9,7 @@ import { BIN, GROWN, planText, running, setup, standIns, THREE_STEPS, TWO, until
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { changedLines } from '../lib/plan-versions.mjs';
-import { swarmPaths, updatePlan, updateRun } from '../lib/store.mjs';
+import { swarmPaths, updateMembers, updatePlan, updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
 
@@ -1755,4 +1755,180 @@ test('silent: a look that slept through its own claim leaves the claim of the pr
   for (const go of held.splice(0)) go();
   await awake;
   assert.equal(s.run().switches.waiting[0].claim, undefined);
+});
+
+// ---- A saved terminal number that is another chat's now ----
+
+/** A chat in a terminal: its entry in herdr-chat's list of chats, and the label that only `hc get` shows. */
+function hosted(s, chat, terminal, { sessionFile, startedAt = 2, status = 'idle', pid } = {}) {
+  const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  s.terminal(terminal, { status, cwd: s.cwd, labels: { 'herdr-chat.chat': chat } });
+  fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ chat, terminal, cwd: s.cwd, startedAt, ...(sessionFile ? { sessionFile } : {}), ...(pid ? { pid } : {}) }));
+}
+const unlisted = (s, chat) => fs.rmSync(path.join(s.appHome, 'data', 'herdr-chat', 'chats', `${chat}.json`));
+/** `hc ls` answers as the real one does, with no labels, and each of these agents is in herdr-chat's list, as a real one is. */
+function asReal(s, ...names) {
+  s.hooks['hc ls'] = () => said({ terminals: fs.readdirSync(s.hcDir).filter((n) => n.endsWith('.json')).map((n) => {
+    const { address, agent, cwd, state, status, turn, where } = JSON.parse(fs.readFileSync(path.join(s.hcDir, n), 'utf8'));
+    return { address, agent, cwd, state, status, turn, where };
+  }) });
+  for (const name of names) hosted(s, s.members()[name].chatId, s.members()[name].terminal);
+}
+/** Which of these terminals had `words` typed into it. */
+const typedIn = (s, words, ...terminals) => terminals.map((t) => { try { return fs.readFileSync(path.join(s.hcDir, `sent-${t}`), 'utf8').includes(words); } catch { return false; } });
+/** The number of `name`'s terminal is another chat's now. Its own chat is nowhere: its entry still names that number. */
+const takenAway = (s, name, status = 'idle') => hosted(s, 'c-somebody-else', s.members()[name].terminal, { status, startedAt: 3 });
+const lost = (s) => s.posts().filter((p) => /was not delivered to/.test(p.text));
+/** @build and @check, who have got each other's numbers, as after a restart of Herdr. */
+async function swapped() {
+  const s = await quest();
+  await s.add('build');
+  await s.add('check', { workspace: 'reviewer' });
+  const { build, check } = s.members();
+  asReal(s);
+  hosted(s, build.chatId, check.terminal);
+  hosted(s, check.chatId, build.terminal);
+  return { s, build, check };
+}
+
+test('number: after two agents got each other\'s numbers, a post to one is typed to it alone, and one look moves both', async () => {
+  const { s, build, check } = await swapped();
+  s.srv.touchWatchdog(s.id);
+  await s.srv.runWatchdogTick(); // one look
+  assert.deepEqual([s.members().build.terminal, s.members().check.terminal], [check.terminal, build.terminal]);
+  const r = await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'for build alone' });
+  await s.tick();
+  assert.deepEqual(typedIn(s, 'for build alone', check.terminal, build.terminal), [true, false]);
+  assert.deepEqual([r.delivered.map((d) => [d.target, d.terminal]), lost(s)], [[['build', check.terminal]], []]);
+});
+
+test('number: a post finds its receiver\'s chat also before any look has moved the records', async () => {
+  const { s, build, check } = await swapped();
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'for build alone' });
+  await s.tick();
+  assert.deepEqual(typedIn(s, 'for build alone', check.terminal, build.terminal), [true, false]);
+});
+
+test('number: after the agents\' own tool processes have looked, a post still finds its own chat', async () => {
+  const { s, build, check } = await swapped();
+  for (const t of [check.terminal, build.terminal]) { const own = s.make(t); await own.tick(); await own.callTool('swarm_read', { swarm_id: s.id }); }
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'for build alone' });
+  await s.tick();
+  assert.deepEqual(typedIn(s, 'for build alone', check.terminal, build.terminal), [true, false]);
+});
+
+test('number: a post of an agent that cannot reach its receiver\'s chat says so in its answer, and nothing is typed', async () => {
+  const s = await quest();
+  await s.add('build');
+  asReal(s, 'build'); // its own entry names the number it had, which is another chat's now
+  const { terminal } = s.members().build;
+  takenAway(s, 'build');
+  const r = await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'for build alone' });
+  await s.tick();
+  await s.tick();
+  assert.deepEqual([r.delivered, r.skipped.map((x) => x.target)], [[], ['build']]);
+  assert.match(r.skipped[0].reason, /not delivered: terminal t\S+ is another chat's now, and its own chat was not found/);
+  assert.deepEqual([typedIn(s, 'for build alone', terminal), lost(s).length, s.sent('coordinator').includes('was not delivered')], [[false], 1, false], 'on the board once, and not typed to the one who has the answer');
+  assert.ok(s.posts().some((p) => p.text === 'for build alone'));
+});
+
+test('number: the person hears on the board that their own post did not reach an agent', async () => {
+  const s = await quest();
+  await s.add('build');
+  asReal(s, 'build');
+  takenAway(s, 'build');
+  const r = await s.make('t77').personPost(s.id, 'how is it going, build?', { terminal: 't77', to: ['build'] });
+  assert.deepEqual([r.delivered.map((d) => d.target), lost(s).length], [['coordinator'], 1]);
+  assert.match(lost(s)[0].text, new RegExp(`^#${r.seq} was not delivered to @build: `));
+});
+
+test('number: a post that waits in the queue is told to whoever wrote it, once, and arrives when the chat is back', async () => {
+  const s = await quest();
+  await s.add('build');
+  await s.add('check', { workspace: 'reviewer' });
+  asReal(s, 'build', 'check');
+  const { chatId, terminal } = s.members().build;
+  const pause = (resume) => s.make('t77').pause(s.id, { terminal: 't77', ...(resume ? { resume: true } : {}) });
+  await s.post('build', 'built it'); // no longer at work, so the pause holds what is meant for it
+  await pause();
+  const r = await s.call('swarm_post', { from: 'check', to: ['build'], text: 'look at this next', kind: 'message' }, 'check');
+  assert.deepEqual([r.delivered.some((d) => d.target === 'build'), lost(s)], [false, []]); // held by the pause, so nothing to tell yet
+  takenAway(s, 'build');
+  await pause(true); // what the pause held waits in the queue now
+  for (let i = 0; i < 3; i++) await s.tick();
+  assert.deepEqual(lost(s).map((p) => [p.to, p.text.startsWith(`#${r.seq} was not delivered to @build: `)]), [[['check'], true]]);
+  assert.deepEqual([s.sent('check').includes(`#${r.seq} was not delivered to @build`), typedIn(s, 'look at this next', terminal)], [true, [false]]);
+  hosted(s, chatId, 't900');
+  await s.tick();
+  assert.deepEqual(typedIn(s, 'look at this next', 't900', terminal), [true, false]);
+});
+
+test('number: a post to @coordinator still arrives after its chat was handed over between terminals', async () => {
+  const s = await quest();
+  await s.add('build');
+  const sessionFile = path.join(s.appHome, 'coordinator-session.jsonl');
+  asReal(s, 'build');
+  hosted(s, 'c-coord', 't1', { sessionFile });
+  updateMembers(s.appHome, s.id, (m) => { Object.assign(m.coordinator, { chatId: 'c-coord', sessionFile }); });
+  // To the terminal and back: the chat's host stays where it was, and the terminal UI runs beside it.
+  s.terminal('t9', { cwd: s.cwd, labels: { 'herdr-chat.tui': 'c-coord' } });
+  await s.post('build', 'first word');
+  s.die('coordinator');
+  // Continued as a chat again: a new chat id in a new terminal, on the same session, and t1 is another chat's now.
+  hosted(s, 'c-back', 't20', { sessionFile, startedAt: 3 });
+  hosted(s, 'c-somebody-else', 't1', { startedAt: 4 });
+  await s.post('build', 'second word');
+  await s.tick();
+  assert.deepEqual([typedIn(s, 'first word', 't1'), typedIn(s, 'second word', 't20', 't1')], [[true], [true, false]]);
+  assert.deepEqual([s.run().waiting, lost(s)], [[], []]);
+});
+
+test('number: a post to @coordinator whose chat is not found is typed to nobody, and whoever posted hears it', async () => {
+  const s = await quest();
+  await s.add('build');
+  asReal(s, 'build');
+  updateMembers(s.appHome, s.id, (m) => { m.coordinator.chatId = 'c-coord'; });
+  hosted(s, 'c-coord', 't1');
+  hosted(s, 'c-somebody-else', 't1', { startedAt: 3 });
+  const r = await s.call('swarm_post', { from: 'build', to: ['coordinator'], text: 'which of the two?', kind: 'question' }, 'build');
+  await s.tick();
+  assert.deepEqual([r.delivered, r.skipped.map((x) => x.target)], [[], ['coordinator']]);
+  assert.match(r.skipped[0].reason, /not delivered: terminal t1 is another chat's now/);
+  assert.deepEqual([typedIn(s, 'which of the two', 't1'), lost(s).length], [[false], 1]);
+  const p = await s.make('t77').personPost(s.id, 'and from me', { terminal: 't77', to: ['coordinator'] });
+  assert.deepEqual([p.delivered, typedIn(s, 'and from me', 't1'), lost(s).length], [[], [false], 2]);
+});
+
+test('number: a chat that started anew, or that the list of chats says nothing sure about, is typed to as before', async () => {
+  const s = await quest();
+  await s.add('build');
+  asReal(s, 'build');
+  const { chatId, terminal } = s.members().build;
+  const session = (name) => path.join(s.appHome, `${name}.jsonl`);
+  const words = [];
+  const tell = async (text) => { words.push(text); await s.post('coordinator', text, { to: ['build'], kind: 'message' }); };
+  // A new conversation: the same host, so the same chat, and another session.
+  hosted(s, chatId, terminal, { sessionFile: session('anew') });
+  await tell('word one');
+  hosted(s, 'c-older', terminal, { startedAt: 1 }); // an older chat that had this number is still listed
+  await tell('word two');
+  unlisted(s, 'c-older');
+  unlisted(s, chatId); // nothing lists the terminal
+  await tell('word three');
+  hosted(s, 'c-gone', terminal, { pid: 999_999 }); // only a chat whose host is gone names it
+  await tell('word four');
+  // The same session in another chat: the agent, continued as a chat again.
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.sessionFile = session('mine'); });
+  hosted(s, 'c-again', terminal, { sessionFile: session('mine'), startedAt: 5 });
+  await tell('word five');
+  unlisted(s, 'c-again');
+  takenAway(s, 'build');
+  s.end('build', 'exited'); // its terminal is over, and the other entry still names the number: nobody sits there
+  await s.post('coordinator', 'over', { to: ['build'], kind: 'message' });
+  updateMembers(s.appHome, s.id, (m) => { delete m.members.build.chatId; }); // a record that names no chat
+  takenAway(s, 'build');
+  await tell('word six');
+  await s.tick();
+  assert.deepEqual([words.filter((w) => !typedIn(s, w, terminal)[0]), lost(s)], [[], []]);
 });

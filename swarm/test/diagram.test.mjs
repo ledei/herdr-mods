@@ -900,3 +900,26 @@ test('diagram: a Pause makes the drawing anew, and a switch then waits for Resum
   await s.make('t77').pause(s.id, { terminal: 't77' });
   assert.equal(node(dataIn(boardOf(canvas)), 'build').waiting[0].reason, 'paused');
 });
+
+test('diagram: a number that is another chat\'s now says nothing about the agent', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  const { chatId, terminal } = s.members().build;
+  const state = async () => node(await drawn(s), 'build').state;
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  const listed = (chat, at, startedAt) => fs.writeFileSync(path.join(chats, `${chat}.json`), JSON.stringify({ chat, terminal: at, cwd: s.cwd, startedAt }));
+  // `hc ls` as the real one answers: no labels.
+  s.hooks['hc ls'] = () => ({ code: 0, stderr: '', stdout: JSON.stringify({ terminals: fs.readdirSync(s.hcDir).filter((n) => n.endsWith('.json')).map((n) => {
+    const { address, cwd, state: is, status } = JSON.parse(fs.readFileSync(path.join(s.hcDir, n), 'utf8'));
+    return { address, cwd, state: is, status };
+  }) }) });
+  listed(chatId, terminal, 1);
+  s.terminal(terminal, { status: 'working', cwd: s.cwd });
+  assert.equal(await state(), 'working');
+  listed('c-somebody-else', terminal, 2);
+  assert.equal(await state(), 'stopped');
+  s.terminal('t900', { status: 'idle', cwd: s.cwd });
+  listed(chatId, 't900', 1);
+  assert.equal(await state(), 'resting');
+});

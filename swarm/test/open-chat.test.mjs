@@ -485,7 +485,7 @@ test('what waits is never typed into a terminal that another chat has by now', a
   s.status('done', 'risk');
   await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
   assert.deepEqual(s.got('risk'), []);
-  assert.deepEqual(waiting(s), [`${seq}>risk`]);
+  assert.deepEqual(waiting(s), [`${seq}>risk`, `${seq + 1}>map`], 'and whoever wrote it is told that it was not delivered');
   fs.rmSync(path.join(s.appHome, 'data', 'herdr-chat', 'chats', 'c-other.json'));
   await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
   assert.deepEqual(s.got('risk'), [], 'and not into one that nothing says is that chat');

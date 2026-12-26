@@ -225,7 +225,7 @@ test('a chat whose registry has no sessionFile is not rescanned', async () => {
     await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: '1', to: ['w'] });
     const first = reads;
     await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: '2', to: ['w'] });
-    assert.equal(reads, first);
+    assert.equal(reads, first + 1, 'one read, to see whose number it is now, and no search for the session file');
   } finally { fs.readdirSync = orig; }
 });
 
