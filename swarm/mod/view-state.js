@@ -958,12 +958,12 @@ function waitOf(selected, workers, progress, list) {
  * The line about what waits for the person: { state, title, sub, bad, buttons }, the last button the one it is about. The
  * draw and the press both ask it, so a press means what was on the screen. `at`: is its document `open` on the Plan tab, is
  * that part `hidden`, what was not sent when they pressed (`unsent`: "box", or "held" for words that could not be sent), `busy`, `error` (what the last try said), and for a plan whether it is
- * `loading`, `unread` or `changed`; `sent`: the yes to this design is on its way; `team`: who revises the plan.
+ * `loading`, `unread` or `changed`, and can they `mark` words in it; `sent`: the yes to this design is on its way.
  */
 export function waitWords(w, at) {
   const { kind } = w, line = (state, title, sub, ...buttons) => ({ state, title, sub, bad: false, buttons: buttons.filter(Boolean) }), bad = (...a) => ({ ...line(...a), bad: true });
   const ready = { plan: "Plan ready for your approval", design: "Design ready for your approval", report: "Ready for your review" }[kind];
-  const how = kind === "plan" ? `Write below to change something, and the ${at.team} will revise the plan.` : w.ended ? `${w.ended}. The report says why.`
+  const how = at.mark ? "To change something, mark it in the plan or write below." : w.ended ? `${w.ended}. The report says why.`
     : w.clean === false ? "Some work is not merged yet." : "To change something, write below.";
   if (!at.open) return line("look", ready, how, { id: "wait-look", label: at.hidden ? `Show ${kind}` : { plan: "Read plan", design: "Look at design", report: "Read report" }[kind] });
   const [id, label, doing] = { plan: ["approve-run", "Approve and run", "Approving…"], design: ["approve-design", "Approve design", "Approving…"], report: ["complete-quest", "Complete quest", "Completing…"] }[kind];
