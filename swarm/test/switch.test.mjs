@@ -113,6 +113,39 @@ test('start: without the option all is as it was: one wait, two looks and no ref
   assert.equal(s.at('--wait phase=idle'), -1);
 });
 
+test('start: a chat that never answers says nothing about its model, and a refused effort does', async () => {
+  const s = await setup().approve();
+  const lead = s.make('t1', { chatReady: { forMs: 40, everyMs: 5 } });
+  const add = (args = {}) => lead.callTool('swarm_add', { swarm_id: s.id, name: 'read', workspace: 'reviewer', brief: 'read it', task: 't', ...args });
+  const other = { provider: 'claude', model: 'opus', effort: 'high', reason: 'it did not start' };
+  const answers = [[(t) => said(bare(t)), /did not answer within/], [(t) => said({ ...bare(t), state: 'finished' }), /terminal ended/]];
+  for (const [answer, why] of answers) {
+    s.hooks['hc get'] = ([, a]) => (a === 't1' ? null : answer(JSON.parse(fs.readFileSync(path.join(s.hcDir, `${a}.json`), 'utf8'))));
+    await assert.rejects(add(), why);
+    assert.match(s.posts().at(-1).text, why, 'the board says it');
+    s.hooks['hc get'] = undefined;
+    await assert.rejects(add(other), /The approved plan starts @read with claude sonnet low/);
+  }
+  assert.equal(s.plan().agentFailures, undefined);
+  s.hooks['host op'] = () => ({ code: 1, stdout: '', stderr: 'no such effort' });
+  await assert.rejects(add(), /no such effort/);
+  s.hooks['host op'] = undefined;
+  assert.equal((await add(other)).model, 'opus');
+});
+
+test('start: in a quest with a recipe, too, a chat that never answers does not mark its model as one that cannot start', async () => {
+  const s = await setup().start({ recipe: 'build' });
+  const lead = s.make('t1', { chatReady: { forMs: 40, everyMs: 5 } });
+  const add = () => lead.callTool('swarm_add', { swarm_id: s.id, ...FIRST });
+  s.hooks['hc get'] = ([, a]) => (a === 't1' ? null : said(bare(JSON.parse(fs.readFileSync(path.join(s.hcDir, `${a}.json`), 'utf8')))));
+  await assert.rejects(add(), /did not answer within/);
+  assert.equal(s.plan().failedStarts, undefined);
+  s.hooks['hc get'] = undefined;
+  s.hooks['host op'] = () => ({ code: 1, stdout: '', stderr: 'no such effort' });
+  await assert.rejects(add(), /no such effort/);
+  assert.ok(s.plan().failedStarts['claude opus']);
+});
+
 /** For the real commands: an hc that ends every wait at once and shows a chat's label only from the 4th look at its terminal. */
 function lateHc(s) {
   const dir = path.join(s.tmp, 'late');

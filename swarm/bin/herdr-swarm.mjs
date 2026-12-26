@@ -1232,7 +1232,8 @@ export function createServer({
 
   /**
    * The id of the chat that starts on `term`, asked for until it is there. `hc wait` cannot tell: a message to the caller ends
-   * it too. An empty or unreadable answer is none; a terminal that has ended, or the time limit, throws.
+   * it too. An empty or unreadable answer is none; a terminal that has ended, or the time limit, throws with `noChat`: that
+   * says nothing about the model, so it is no reason to use another one.
    */
   async function chatOf(term) {
     const end = Date.now() + chatReady.forMs;
@@ -1240,13 +1241,13 @@ export function createServer({
       const t = await getHcTerminal(term);
       const id = t?.labels?.['herdr-chat.chat'];
       if (id) return id;
-      if (t && !isLiveTerm(t)) throw new Error('its terminal ended before its chat was there');
+      if (t && !isLiveTerm(t)) throw Object.assign(new Error('its terminal ended before its chat was there'), { noChat: true });
       if (Date.now() >= end) break;
       await new Promise((r) => setTimeout(r, chatReady.everyMs));
     }
     // Labelling can fail while the chat itself works: then its own registry knows it.
     const { chatId } = chatIdentity({ terminal: term });
-    if (!chatId) throw new Error(`its chat did not answer within ${Math.round(chatReady.forMs / 1000)} s, so it was ended. Start it again`);
+    if (!chatId) throw Object.assign(new Error(`its chat did not answer within ${Math.round(chatReady.forMs / 1000)} s, so it was ended. Start it again`), { noChat: true });
     return chatId;
   }
 
@@ -1287,7 +1288,7 @@ export function createServer({
   // An agent that could not start as planned: said on the board, and remembered, because only then may it start differently.
   function startFailed(swarmId, name, start, err) {
     const why = `${start.provider} ${start.model} ${start.effort} did not start: ${err.message}`;
-    if (start.planned) updatePlan(appHome, swarmId, (p) => { p.agentFailures = { ...p.agentFailures, [start.planned]: why }; });
+    if (start.planned && !err.noChat) updatePlan(appHome, swarmId, (p) => { p.agentFailures = { ...p.agentFailures, [start.planned]: why }; });
     appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: ['coordinator'], text: `@coordinator @${name} did not start. ${why}`, channel: 'system', kind: 'blocked' });
   }
 
@@ -1535,7 +1536,7 @@ export function createServer({
     } catch (err) {
       await undoStart();
       if (start) startFailed(swarmId, name, start, err);
-      if (plan.recipe) updatePlan(appHome, swarmId, (p) => { p.failedStarts = { ...p.failedStarts, [ran]: err.message.slice(0, 300) }; });
+      if (plan.recipe && !err.noChat) updatePlan(appHome, swarmId, (p) => { p.failedStarts = { ...p.failedStarts, [ran]: err.message.slice(0, 300) }; });
       throw err;
     }
     if (plan.failedStarts?.[ran]) updatePlan(appHome, swarmId, (p) => { delete p.failedStarts?.[ran]; });
