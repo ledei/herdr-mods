@@ -654,6 +654,108 @@ test("a stopped or a paused step is not named, also when an agent that finished 
   assert.deepEqual(first("done done running:bo todo", "al", {}, paused), ["pause", "Paused", "You paused The house", "Nobody works right now", 0]);
 });
 
+// ---- quick fix 6: a step that passed before and was opened again by newer work ----
+
+const WHY = " changed after it was finished", BECAUSE = (x) => `Passed before. Needs one more check, because ${x} changed its files`;
+/** Step 1 of The house passed; step 3 of The garden, which builds on it, then changed src/Lamp.js. `more` changes the saved record. */
+const openedAgain = ({ first = {}, house = {}, row: file = {}, files, cases = [], posts = [], members = {}, workers = [], lanes: words = "done:al done:bo todo todo", record: more = {}, planSteps, earlierDone } = {}) => {
+  const tasks = [task(1, "s1", words, { begun: 20, owns: [{ repo: "/r", path: "src" }], ...first }), task(2, "s1", DONE, { begun: 5, owns: [{ repo: "/r", path: "docs" }] }), task(3, "s2", TODO, { begun: 15, owns: [] })];
+  const record = { fold: true, quests: [side("s1", "The house", { once: true, turn: 21, reopened: { why: `src/Lamp.js${WHY}` }, ...house }), side("s2", "The garden", { after: ["s1"], turn: 16 })], tasks, cases,
+    files: files ?? [{ repo: "/r", path: "src/Lamp.js", quests: ["s1", "s2"], tasks: ["1", "3"], by: [], commits: [], ...file }], ...more };
+  return listOf({ record, members: { al: who(idle, "researcher"), bo: who(idle), ti: who(idle, "tester"), ...members }, posts: [passedAt(4), ...posts], earlierDone,
+    planSteps: planSteps === undefined ? tasks.map((t) => ({ id: t.id, title: t.name, workers: t.id === "1" ? ["al", "bo", "ti", ...workers] : [] })) : planSteps });
+};
+/** A result about step 1, after its builder began. */
+const result = (seq, text, from = "ti") => post(seq, from, "review", `${text} abc1234 step 1`, { ts: AT + seq }), passedAt = (seq) => result(seq, "VERIFIED");
+const saidOf = (list) => { const r = row(list, 1); return [r.mark, r.who, Boolean(r.again), r.lanes?.map((l) => l.is).join(" ") ?? null, list.done, list.again ?? 0]; };
+const BEFORE = (x) => ["wait", BECAUSE(x), true, null, 1, 1], TODAY = ["wait", "Built, waits for a tester", false, "done done todo todo", 1, 0];
+
+test("a step that passed and whose files newer work changed says so, and is counted apart", () => {
+  assert.deepEqual(saidOf(openedAgain()), BEFORE("step 3"));
+  assert.deepEqual(saidOf(openedAgain({ first: { lanes: lanes("done:bo todo", ["builder", "checker"]) } })), BEFORE("step 3"), "a step with two parts");
+});
+
+test("the row names a step only when exactly one changed the file and builds on this side quest", () => {
+  const newer = BEFORE("newer work"), same = { repo: "/r", path: "src/Lamp.js", quests: [], tasks: ["3"] };
+  assert.deepEqual(saidOf(openedAgain({ row: { tasks: ["1"] } })), newer, "nobody else is saved");
+  assert.deepEqual(saidOf(openedAgain({ row: { tasks: ["3", "9"] } })), newer, "two did");
+  assert.deepEqual(saidOf(openedAgain({ row: { tasks: ["9"] } })), newer, "a step the record does not have");
+  assert.deepEqual(saidOf(openedAgain({ files: [same, { ...same, repo: "/other" }], first: { owns: [{ repo: "/r", path: "src" }, { repo: "/other", path: "" }] } })), newer, "two files with that path, both its own");
+  const record = (after) => ({ quests: [side("s1", "The house", { once: true, turn: 21, reopened: { why: `src/Lamp.js${WHY}` } }), side("s2", "The garden", { after, turn: 16 })] });
+  assert.deepEqual(saidOf(openedAgain({ record: record([]) })), newer, "it does not build on it");
+});
+
+test("opened again for another reason, or not surely by a change of its files: today's words", () => {
+  for (const why of ["the case \"it lights\" failed", "step 1 (Part 1) turned out to be high", "the person added a sound", "look at it once more", "src/Lamp.js is too dark", "src/Lamp.js"]) assert.deepEqual(saidOf(openedAgain({ house: { reopened: { why } } })), TODAY, why);
+  assert.deepEqual(saidOf(openedAgain({ house: { turn: 30 } })), TODAY, "another step was opened");
+  assert.deepEqual(saidOf(openedAgain({ house: { once: false } })), TODAY, "it was never finished");
+  assert.deepEqual(saidOf(openedAgain({ first: { owns: [{ repo: "/r", path: "lib" }] }, row: { tasks: ["3"] } })), TODAY, "the file is not this step's");
+  assert.deepEqual(saidOf(openedAgain({ first: { owns: [{ repo: "/r", path: "sr" }] }, row: { tasks: ["3"] } })), TODAY, "a folder that only begins the same");
+  assert.deepEqual(saidOf(openedAgain({ first: { owns: [] }, row: { tasks: ["1", "3"] } })), BEFORE("step 3"), "it changed the file itself");
+  assert.deepEqual(saidOf(openedAgain({ record: { fold: false }, first: { owns: [{ repo: "/r", path: "src/lamp.js" }] }, row: { tasks: ["3"] } })), TODAY, "upper and lower case differ here");
+  assert.deepEqual(saidOf(openedAgain({ record: { fold: true }, first: { owns: [{ repo: "/r", path: "src/lamp.js" }] }, row: { tasks: ["3"] } })), BEFORE("step 3"), "and here they do not");
+});
+
+test("a found fault is never hidden behind Passed before", () => {
+  const fixed = { lanes: { ...lanes("done:al done:bo todo todo"), builder: lane("done", "bo", { at: AT + 50 }) } };
+  const no = result(9, "NOT VERIFIED");
+  assert.equal(saidOf(openedAgain({ posts: [no], lanes: "done:al todo todo todo" }))[2], false, "sent back, nobody has it yet");
+  assert.deepEqual(saidOf(openedAgain({ posts: [no], first: fixed })), TODAY, "found and fixed, waits for its check");
+  assert.deepEqual(saidOf(openedAgain({ first: fixed })), TODAY, "also when the post that found it is gone");
+  assert.deepEqual(saidOf(openedAgain({ posts: [result(9, "INCONCLUSIVE")] })), TODAY, "the check could not be done");
+  const ve = who({ ...idle, workspace: "worktree" }, "verifier");
+  assert.deepEqual(saidOf(openedAgain({ posts: [result(9, "NOT VERIFIED", "ve")], members: { ve } })), TODAY, "found by a verifier in a folder of its own, outside the step");
+  assert.deepEqual(saidOf(openedAgain({ posts: [result(9, "NOT VERIFIED", "ve")], members: { ve }, workers: ["ve"] })), TODAY, "and in the step");
+  assert.deepEqual(saidOf(openedAgain({ posts: [post(9, "ve", "review", "NOT VERIFIED abc1234 whole quest", { ts: AT + 9 })], members: { ve } })), TODAY, "about the whole quest");
+  assert.deepEqual(saidOf(openedAgain({ posts: [no, passedAt(10)] })), BEFORE("step 3"), "and passed after that");
+  assert.deepEqual(saidOf(openedAgain({ members: { ve }, earlierDone: [{ from: "ve", kind: "review", text: "NOT VERIFIED abc1234 step 1" }] })), BEFORE("step 3"), "an old one without a number: the builder did not begin again");
+  assert.deepEqual(saidOf(openedAgain({ members: { ve }, first: fixed, earlierDone: [{ from: "ve", kind: "review", text: "NOT VERIFIED abc1234 step 1" }] })), TODAY, "and there it did");
+  assert.deepEqual(saidOf(openedAgain({ cases: [{ id: "s1.1", quest: "s1", result: "fail", old: false }] })), TODAY, "a case of its side quest failed");
+  assert.deepEqual(saidOf(openedAgain({ cases: [{ id: "s1.1", quest: "s1", result: "fail", old: true }, { id: "s2.1", quest: "s2", result: "fail", old: false }] })), BEFORE("step 3"), "one that counts no more, and another one's");
+});
+
+test("with somebody at the check, or one part of it done, the parts are back", () => {
+  assert.deepEqual(saidOf(openedAgain({ lanes: "done:al done:bo running:ti todo", members: { ti: who({}, "tester") } })), ["now", "@ti tests it", false, "done done now todo", 1, 0]);
+  assert.deepEqual(saidOf(openedAgain({ lanes: "done:al done:bo done:ti todo" })), ["wait", "Tested, waits for the final check", false, "done done done todo", 1, 0]);
+  const left = lanes("done:al done:bo todo todo");
+  left.checker.lost = "ti";
+  assert.equal(saidOf(openedAgain({ first: { lanes: left } }))[1], "@ti left it, nobody has it now");
+  const later = lanes("done:al done:bo todo todo");
+  later.prover.lost = "ti";
+  assert.deepEqual(saidOf(openedAgain({ first: { lanes: later } })), TODAY, "somebody left the final check");
+  assert.equal(saidOf(openedAgain({ lanes: "done:al done:bo done todo" }))[2], false, "a check that is done and names nobody");
+  const passed = openedAgain({ lanes: "done:al done:bo done:ti done:ti" });
+  assert.deepEqual(saidOf(passed), ["done", "", false, null, 2, 0], "checked again and passed");
+});
+
+test("a step that never passed, or whose result is not known, keeps today's words; so does an old or damaged record", () => {
+  const at = (over) => saidOf(openedAgain(over));
+  const never = listOf({ record: { fold: true, quests: [side("s1", "The house", { once: true, turn: 21, reopened: { why: `src/Lamp.js${WHY}` } })], cases: [], tasks: [task(1, "s1", "done:al done:bo todo todo", { begun: 20, owns: [{ repo: "/r", path: "src" }] })], files: [{ repo: "/r", path: "src/Lamp.js", quests: ["s1"], tasks: ["1"] }] }, planSteps: [{ id: "1", title: "Part 1", workers: ["bo", "ti"] }], members: { bo: who(idle), ti: who(idle, "tester") }, posts: [] });
+  assert.deepEqual(saidOf(never), ["wait", "Built, waits for a tester", false, "done done todo todo", 0, 0]);
+  assert.deepEqual(at({ planSteps: null }), TODAY, "the plan file cannot be read");
+  assert.deepEqual(at({ first: { begun: undefined } }), TODAY);
+  assert.deepEqual(at({ house: { turn: undefined, reopened: {} } }), TODAY);
+  assert.deepEqual(at({ house: { reopened: { why: 7 } } }), TODAY);
+  assert.deepEqual(at({ first: { owns: undefined }, row: { tasks: undefined } }), TODAY);
+  assert.deepEqual(at({ first: { owns: [null, { path: 3 }] }, row: { tasks: null } }), TODAY);
+  for (const files of [[], [null], "x", {}, [{ path: 3 }]]) assert.deepEqual(at({ files }), TODAY, JSON.stringify(files));
+  assert.deepEqual(at({ record: { files: undefined, cases: undefined } }), TODAY);
+  assert.deepEqual(at({ record: { cases: "x" } }), TODAY, "the cases cannot be read");
+  assert.deepEqual(at({ first: { lanes: { ...lanes("done:al done:bo todo todo"), builder: lane("done", "bo", { at: null }) } } }), TODAY, "no time is saved");
+});
+
+test("a side quest with one step says it once", () => {
+  const alone = (why) => row(listOf({ record: { fold: true, cases: [], quests: [side("s1", "Oil it", { once: true, turn: 21, reopened: { why } }), side("s2", "The garden", { after: ["s1"] })],
+    tasks: [task(1, "s1", "done:al done:bo todo todo", { name: "Oil it", begun: 20, owns: [{ repo: "/r", path: "src" }] }), task(3, "s2", TODO), task(4, "s2", TODO)], files: [{ repo: "/r", path: "src/Lamp.js", quests: ["s1"], tasks: ["3"] }] },
+  planSteps: [{ id: "1", title: "Oil it", workers: ["bo", "ti"] }], members: { bo: who(idle), ti: who(idle, "tester") }, posts: [passedAt(4)] }), 1);
+  assert.deepEqual([alone(`src/Lamp.js${WHY}`).who, alone(`src/Lamp.js${WHY}`).why], [BECAUSE("step 3"), ""]);
+  assert.deepEqual([alone("once more").who, alone("once more").why], ["Built, waits for a tester", "Opened again"]);
+});
+
+test("with nothing to check again the list has no such field", () => {
+  assert.equal("again" in listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO)] }), false);
+});
+
 test("the step that needs a stopped one still says it waits for it", () => {
   const list = listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO, { after: ["1"] })], posts: [decision(3, { kind: "stopped", step: "1", why: "The time was not measured." })] });
   assert.deepEqual([row(list, 1).mark, list.done, row(list, 2).why], ["stop", 0, "Waits for step 1"]);

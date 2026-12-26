@@ -798,6 +798,20 @@ function staysDone(selected, step, { pass, passAt }, names, people) {
   return names.every((n) => ["rests", "left"].includes(people[n]?.state) || !(selected.members[n].briefSeq > at));
 }
 
+/**
+ * When step `id` passed, as a time, or null when that is not certain: also a tester whose result does not count for the tick
+ * (one with a folder of its own, or in no step) can have found a fault since.
+ */
+function surePass({ members }, id, { pass, passAt }, names, posts) {
+  if (pass !== true || !Number.isFinite(passAt)) return null;
+  // An old post of somebody outside the steps comes without a number; a fault it found shows in when the builder began again.
+  const later = posts.some((p) => {
+    const said = p?.seq > passAt && isTester(members[p.from]) && resultOf(p);
+    return said && said.result !== "VERIFIED" && (said.step === null ? names.includes(p.from) : said.step === "whole" || String(said.step) === id);
+  });
+  return later ? null : posts.find((p) => p?.seq === passAt)?.ts ?? null;
+}
+
 /** The step list (step-list.js), the same for the panel and the pill. It is kept with the progress it was made from. */
 function stepList(selected, workerNodes) {
   const progress = deriveProgress(selected, workerNodes);
@@ -820,7 +834,7 @@ function stepList(selected, workerNodes) {
     const status = staysDone(selected, s, fact, names, people) ? "done" : s.status;
     return {
       id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status, failed: Boolean(s.failed) || fact.pass === false, unclear: fact.unclear, handedIn: Boolean(s.handedIn) || fact.handedIn,
-      tested: fact.tested, builds: fact.builds, stop: fact.stop, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]), done: fact.done.includes(name), tests: CHECKS.test(String(members[name].role || "").trim()), challenger: /^challenger\b/i.test(members[name].role ?? ""), leads: planned.length > 0 && members[name].role === "coordinator" })),
+      tested: fact.tested, passedAt: surePass(selected, id, fact, names, posts), builds: fact.builds, stop: fact.stop, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]), done: fact.done.includes(name), tests: CHECKS.test(String(members[name].role || "").trim()), challenger: /^challenger\b/i.test(members[name].role ?? ""), leads: planned.length > 0 && members[name].role === "coordinator" })),
     };
   });
   const sound = Boolean(plan.sideQuests) && soundRecord(selected.record);

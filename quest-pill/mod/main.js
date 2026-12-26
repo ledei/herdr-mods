@@ -3,7 +3,7 @@
 import { View, div, svg } from "gpui-kit";
 import { Button, Scrollbar, h_flex, v_flex } from "gpui-base";
 import { agents, appHome, closeOverlay, exec, focused, layout, notify, openOverlay, run, setShared, settings, shared, terminals, theme } from "herdr";
-import { bestOf, drawSteps, firstOf, goButton, quietButton, stepsBar } from "./step-list.js";
+import { bestOf, countWords, drawSteps, firstOf, goButton, quietButton, stepsBar } from "./step-list.js";
 
 const COMPLETED_MS = 4000;
 const ASK_MS = 6000; // how long "Close all agents?" waits for an answer
@@ -311,12 +311,15 @@ export default class QuestPill extends View {
     const [width, height] = (() => { try { const v = globalThis.window.viewport_size(); return [Math.max(200, Math.min(MAX_W, Math.floor(chatWidth(layout(), v.width / zoom)) - 2 * SIDE)), v.height / zoom]; } catch { return [MAX_W, 800]; } })();
     const short = width < NARROW && bar.kind === "pause" && Boolean(bar.action?.quest); // no room for a long button beside the words
     const words = !short ? bar.text : bar.action.many && !bar.text.startsWith("You paused ") ? `${firstOf(list.groups.filter((g) => g.paused))}. ${bar.text}` : bar.text.replace("You paused ", "");
-    const text = `${words}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
+    const text = `${words}${bar.more ? `, and ${bar.more} more` : ""}`, counts = loud ? "" : countWords(list), short_ = counts.split(",")[0];
+    // What is to check again gives way first. The widths are estimates a little above Geist's: the gaps, the dot, the chevron and the step bar, then the words.
+    const room = width - 105 - (width >= NO_BAR_W ? ONE_BAR_W + 9 : 0) - (act ? ACT_W : 0) - bar.word.length * 6.9 - text.length * 6.1;
+    const count = !open && counts.length * 6.1 <= room ? counts : short_;
     // Counted from the room there is: closed, the bar is only as wide as its words, and a share of that would cut them.
     const wordMost = Math.floor((width - 16 - (act ? ACT_W : 0)) * 0.62); // 16: the padding
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
-    const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
+    const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, counts, open ? "open" : "closed"].filter(Boolean).join(", "))
       .flex().items_center().justify_center().w(22).h(22).rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
       .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(14).flex_none().text_color(quiet));
     const head = h_flex().id("qp-row").w_full().h(ROW_H).items_center().pr(act ? EDGE_PAD : 0).gap(4)

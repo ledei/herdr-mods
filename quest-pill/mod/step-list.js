@@ -46,6 +46,8 @@ export const firstOf = (quests) => `${quests[0].name}${quests.length > 1 ? ` and
  * each agent does now; `paused` and `pausedQuests` the pauses; `asks` the open questions.
  * @returns { is: "ok"|"unread"|"bad", done, total (null: no count), head, calm, waiting, bar, pause?, groups, extra }
  *   `pause`: { text, action } of the whole quest when the bar has something more urgent
+ *   again: how many steps passed before and need one more check (left out when none); such a row has `again` beside the mark
+ *   "wait", so a pill from before it still draws the row
  *   group { id, name, single, right, why (it stopped), paused, action (its Resume), done, open, rows }, row { no, name, mark, who, why, at, lanes }
  *   mark: done, now, ask, rest, pause, stop, off (it can't go on), wait (between two agents), todo
  */
@@ -69,6 +71,27 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const needsWord = (q) => Boolean(q.stopped) && !q.locked && asks.some((a) => a.quest === q.id);
   const undone = new Set(tasks.filter((t) => !isDone(t)).map((t) => t.id));
 
+  /**
+   * Why a step that passed needs one more check, or null when that is not certain: newer work changed one of its files after
+   * its side quest was finished (recordChange in lib/side-quests.mjs), and nobody has checked it or found a fault since.
+   */
+  const passedBefore = (t, quest) => {
+    const why = quest.reopened?.why, at = known.get(t.id)?.passedAt, rows = (x) => (Array.isArray(x) ? x.filter(Boolean) : []);
+    const spell = (p) => (record.fold ? String(p).normalize("NFC").toLowerCase() : String(p)), checks = [t.lanes.checker, t.lanes.prover].filter(Boolean);
+    // openAgain numbers the step it opens, and its side quest right after it.
+    if (!quest.once || quest.locked || quest.stopped || !Number.isFinite(t.begun) || t.begun + 1 !== quest.turn) return null;
+    if (!checks.length || checks.some((l) => l.state !== "todo" || l.agent || l.lost) || t.lanes.builder?.state !== "done" || (t.lanes.researcher && t.lanes.researcher.state !== "done")) return null;
+    // A found fault goes back to the builder, so then its part began after the pass.
+    if (!Number.isFinite(at) || !Number.isFinite(t.lanes.builder.at) || t.lanes.builder.at >= at) return null;
+    if (!Array.isArray(record.cases) || rows(record.cases).some((c) => c.quest === quest.id && c.result === "fail" && !c.old)) return null;
+    const files = rows(record.files).filter((f) => isText(f.path) && why === `${f.path} changed after it was finished`);
+    const owns = (f) => rows(t.owns).some((o) => o.repo === f.repo && typeof o.path === "string" && (o.path === "" || spell(f.path) === o.path || spell(f.path).startsWith(`${o.path}/`)));
+    if (!files.length || !files.every((f) => owns(f) || rows(f.tasks).includes(t.id))) return null;
+    const others = rows(files[0].tasks).filter((id) => tasks.find((x) => x.id === id)?.quest !== quest.id), by = tasks.find((x) => x.id === others[0]);
+    const sure = files.length === 1 && others.length === 1 && record.quests.find((q) => q.id === by?.quest)?.after.includes(quest.id);
+    return `Passed before. Needs one more check, because ${sure ? stepsIn(others) : "newer work"} changed its files`;
+  };
+
   const ofTask = (t, quest) => {
     const row = { no: t.id, name: nameOf(t.id, t.name), mark: "todo", who: "", why: "", at: null, lanes: null }, stop = stopOf(t);
     // At the report the engine stops each open step of a stopped side quest: its heading says why.
@@ -88,6 +111,8 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
       return parts(mark, who, mark === "now" ? lane.at ?? null : null);
     }
     if (lane.lost) return parts("wait", `@${lane.lost} left it, nobody has it now`);
+    const before = passedBefore(t, quest);
+    if (before) return { ...row, mark: "wait", who: before, again: true };
     if (has || t.rounds > 0 || lane.state !== "todo") return parts("wait", has ? `${HAS[has]}, waits for ${NEEDS[at]}` : `Waits for ${NEEDS[at]}`);
     const after = t.after.filter((id) => undone.has(id));
     return { ...row, why: after.length ? `Waits for ${stepsIn(after)}` : "Not started" };
@@ -121,7 +146,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
     const begun = list.some((r) => r.mark !== "todo"), all = done === list.length, single = list.length === 1;
     const before = q.after.map((id) => open.get(id)).filter((o) => o && !o.locked && !(o.once && !o.stopped)).map((o) => o.name); // as notReady in lib/side-quests.mjs
     const count = begun ? `${done} of ${list.length}` : before.length ? `Waits for ${inWords(before)}` : "Not started";
-    const why = q.stopped && !q.locked ? line(q.stopped.why) : "", says = needsWord(q) ? "Needs your word" : q.stopped ? "Stopped" : pausedQuests[q.id] ? "Paused" : q.reopened ? "Opened again" : "";
+    const why = q.stopped && !q.locked ? line(q.stopped.why) : "", says = needsWord(q) ? "Needs your word" : q.stopped ? "Stopped" : pausedQuests[q.id] ? "Paused" : q.reopened && !(single && list[0].again) ? "Opened again" : "";
     if (single) {
       const [r] = list;
       if (!mine[0].name.startsWith(q.name)) r.name = `${q.name}: ${r.name}`;
@@ -138,7 +163,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
 
   const rows = groups.flatMap((g) => g.rows), counted = is === "ok" && numbered && rows.length > 0;
   const nos = (...marks) => rows.filter((r) => marks.includes(r.mark)).map((r) => r.no);
-  const total = counted ? rows.length : null, done = counted ? nos("done").length : null, every = counted && done === total;
+  const total = counted ? rows.length : null, done = counted ? nos("done").length : null, every = counted && done === total, again = counted ? rows.filter((r) => r.again).length : 0;
   // Steps that no row shows at work although one of their agents is: its part is done, or the step is.
   const still = (is) => rows.filter((r) => is(r.mark) && [...(known.get(r.no)?.workers ?? []).filter((w) => !w.leads).map((w) => w.name), ...Object.values(tasks.find((t) => t.id === r.no)?.lanes ?? {}).map((l) => l.agent)].some(works)).map((r) => r.no);
   const atWork = !numbered ? [] : nos("now").length ? nos("now", "rest", "ask") : still((mark) => !["done", "stop", "pause"].includes(mark)), ended = [...open.values()].filter((q) => q.stopped && !q.locked);
@@ -175,7 +200,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
     : every ? "Every step is done" : named.length ? `Now: ${stepsIn(named)}` : working || "Building";
   for (const g of groups) if (live && bar.action?.quest !== g.id && pausedNow.some((q) => q.id === g.id)) g.action = resumes(open.get(g.id));
   return {
-    is, done, total, head, waiting, bar, groups, ...(paused && bar.kind === "ask" ? { pause: { text: pauseWords, ...can({ kind: "resume", by: paused.by }) } } : {}), calm: is === "bad" ? "The agents are not affected. It tries again by itself." : calm,
+    is, done, total, ...(again ? { again } : {}), head, waiting, bar, groups, ...(paused && bar.kind === "ask" ? { pause: { text: pauseWords, ...can({ kind: "resume", by: paused.by }) } } : {}), calm: is === "bad" ? "The agents are not affected. It tries again by itself." : calm,
     ...(extra?.total && is === "ok" ? { extra: `${extra.label || "Fix work"}${extra.running ? `: ${extra.running} running` : " done"}` } : {}),
   };
 }
@@ -224,7 +249,9 @@ export function stepsBar(kit, t, list, width) {
     .children(list.total <= FEW ? marks.map((m, i) => piece(`steps-seg-${i}`, width && 16, m === "done" ? 1 : 0)) : [piece("steps-seg", width, list.done / list.total)]);
 }
 
-const SAYS = { done: "Done", now: "At work", ask: "Waits for you", rest: "Rests", pause: "Paused", stop: "Stopped", off: "Can't go on", wait: "Between two agents", todo: "Not started" };
+const SAYS = { done: "Done", now: "At work", ask: "Waits for you", rest: "Rests", pause: "Paused", stop: "Stopped", off: "Can't go on", wait: "Between two agents", todo: "Not started", again: "Passed before, to check again" };
+/** "9 of 20 done, 3 to check again" */
+export const countWords = (list) => (list.total ? `${list.done} of ${list.total} done${list.again ? `, ${list.again} to check again` : ""}` : "");
 const LANE_SAYS = { done: "done", now: "now", ask: "waits for you", rest: "rests", pause: "paused", off: "can't go on", todo: "not yet" };
 
 /**
@@ -263,6 +290,7 @@ export function drawSteps(kit, o) {
     const full = bestOf(on, 3, [t.done, t.foreground]);
     const edge = { done: full, now: blue, ask: red, rest: light, pause: light, off: red, wait: blue }[kind] ?? grey;
     const dot = (c) => div().w(6).h(6).rounded(99).bg(c), dash = (w, h) => div().w(w).h(h).bg(light);
+    if (kind === "again") return h_flex().w(16).h(16).mt(1).flex_none().items_center().justify_center().role("image").accessibility_label(SAYS[kind]).child(svg(`${o.icons}/again.svg`).size(15).flex_none().text_color(light));
     return h_flex().w(16).h(16).mt(1).flex_none().rounded(99).items_center().justify_center().gap(2).border(1).border_color(edge)
       .role("image").accessibility_label(SAYS[kind])
       .when(kind === "done", (e) => e.bg(full).text_size(10).text_color(bestOf(full, 4.5, [t.solid_foreground, t.background, t.foreground])).child("✓"))
@@ -285,11 +313,11 @@ export function drawSteps(kit, o) {
   const said = (id, text, button) => wide(id, 130, 8, h_flex().w_full().gap(8).items_center().child(red()).child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(text)), button).mt(7);
 
   const row = (r, key) => {
-    const card = Boolean(r.lanes) || ["now", "ask", "rest", "pause", "off"].includes(r.mark);
+    const kind = r.again ? "again" : r.mark, card = Boolean(r.lanes) || ["now", "ask", "rest", "pause", "off"].includes(r.mark);
     const on = !card ? bg : r.mark === "now" ? tint(bg, t.accent, 0.09) : r.mark === "ask" ? tint(bg, t.blocked, 0.1) : tint(bg, t.foreground, 0.045);
     const soft = softOn(on, t), since = sinceWords(r.at, o.now), who = [r.who, since].filter(Boolean).join(", ");
     return h_flex().id(`steps-row-${key}`).role("list_item").w_full().items_start().gap(8)
-      .when(card, (e) => e.child(mark(r.mark, on)).bg(on).rounded(8).px(6).pt(8).pb(9)).when(!card, (e) => e.child(mark(r.mark, on)).px(6).py(6))
+      .when(card, (e) => e.child(mark(kind, on)).bg(on).rounded(8).px(6).pt(8).pb(9)).when(!card, (e) => e.child(mark(kind, on)).px(6).py(6))
       .when(r.no !== "", (e) => e.child(div().min_w(17).flex_none().text_right().text_size(12.5).text_color(soft).child(r.no)))
       .child(v_flex().flex_1().min_w(0)
         .child(div().w_full().text_size(12.5).text_color(r.mark === "done" ? soft : t.foreground).when(card, (e) => e.font_semibold()).child(r.name))
@@ -318,12 +346,12 @@ export function drawSteps(kit, o) {
   };
 
   const red = () => div().w(7).h(7).rounded(99).flex_none().bg(bestOf(bg, 3, [t.blocked, t.foreground]));
-  const count = list.total ? `${list.done} of ${list.total} done` : "", loud = list.bar.kind === "ask" || list.bar.kind === "pause";
+  const count = countWords(list), loud = list.bar.kind === "ask" || list.bar.kind === "pause";
   const top = v_flex().id("steps-now").w_full().px(12).pt(10).pb(11)
     .child(h_flex().w_full().items_start().gap(10)
       .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child(chat && list.is !== "bad" ? o.title : list.head))
-      // Over the chat the closed line already has the count, but not while it says what waits for you.
-      .when(Boolean(count) && (!chat || loud), (e) => e.child(div().flex_none().text_size(11.5).text_color(quiet).child(count))))
+      // Over the chat the closed line already has the count, but not while it says what waits for you, and not what is to check again.
+      .when(Boolean(count) && (!chat || loud || list.again), (e) => e.child(div().flex_none().when(Boolean(list.again), (x) => x.max_w("55%").text_right()).text_size(11.5).text_color(quiet).child(count))))
     .children(!chat && list.total ? [div().w_full().mt(8).child(stepsBar(kit, t, list, null))] : [])
     .children(!chat && loud ? [said("steps-ask", `${list.bar.kind === "ask" ? `${list.bar.word}: ` : ""}${list.bar.text}${list.bar.more ? `, and ${list.bar.more} more` : ""}`, go("steps-act", list.bar.action))] : [])
     .children(list.pause ? [said("steps-paused", `Paused. ${list.pause.text}`, go("steps-pause", list.pause.action))] : [])
