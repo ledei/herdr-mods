@@ -351,14 +351,17 @@ export class PinBoard {
   private s: Stored;
   private typingAt = -Infinity;
   private now: () => number;
+  private log: (msg: string) => void;
 
-  constructor(file: string, now: () => number = Date.now) {
+  constructor(file: string, now: () => number = Date.now, log: (msg: string) => void = () => {}) {
     this.file = file;
     this.now = now;
+    this.log = log;
     this.s = empty();
     try {
       if (existsSync(file)) this.s = { ...empty(), ...(JSON.parse(readFileSync(file, "utf8")) as Partial<Stored>) };
     } catch {}
+    if (!Array.isArray(this.s.questions)) this.s.questions = [];
     delete (this.s as { key?: string }).key; // an old file's key went out in its tails: never a secret
     // The last host may have been killed: nothing it waited for, or had on its way, still is.
     for (const q of this.s.questions) {
@@ -409,7 +412,7 @@ export class PinBoard {
     if (!h || h.read) return;
     h.read = true;
     this.prune();
-    this.save();
+    this.note();
   }
 
   private prune(): void {
@@ -550,15 +553,21 @@ export class PinBoard {
 
   // ---- questions
 
-  /** Keeps a question; its id here. `near`: the text of `item`, the message before it. */
+  /** Keeps a question; its id here. `near`: the text of `item`, the message before it. One that can't be saved is an error, and not kept. */
   ask(body: QuestionBody, o: { asked: "wait" | "pin"; session: SessionKey; private?: boolean; timeoutAt?: number; item?: string; near?: string }): string {
     const q: Kept = {
       ...body, id: `q-${randomBytes(6).toString("hex")}`, asked: o.asked, at: this.now(), state: o.asked === "wait" ? "waiting" : "open", closed: false, private: o.private === true, session: o.session,
       ...(o.timeoutAt !== undefined ? { timeoutAt: o.timeoutAt } : {}), ...(o.item ? { item: o.item, near: (o.near ?? "").slice(0, MAX_PIN) } : {}),
     };
-    this.s.questions.unshift(q);
+    const { questions, unseen } = this.s;
+    this.s.questions = [q, ...questions];
     if (o.asked === "pin") this.s.unseen++;
-    this.save();
+    try {
+      this.save();
+    } catch (e) {
+      Object.assign(this.s, { questions, unseen });
+      throw e;
+    }
     return q.id;
   }
 
@@ -566,9 +575,29 @@ export class PinBoard {
     return this.s.questions.find((q) => q.id === id);
   }
 
+  /** `f` tells what has happened, which holds whether it can be saved or not. */
   private change(id: string, f: (q: Kept) => boolean | void): void {
     const q = this.s.questions.find((x) => x.id === id);
-    if (q && f(q) !== false) this.save();
+    if (q && f(q) !== false) this.note();
+  }
+
+  /**
+   * What the person or the agent does to a question. To one the agent waits for it happens now, saved or not: that ask
+   * ends with it. To any other only when it is saved, else it is an error and all is as it was: an answer that goes as
+   * a message must not go twice.
+   */
+  private act(id: string, f: (q: Kept) => void): void {
+    const i = this.s.questions.findIndex((x) => x.id === id);
+    const q = this.s.questions[i];
+    if (!q || q.state === "waiting") return this.change(id, f);
+    const before = { ...q };
+    f(q);
+    try {
+      this.save();
+    } catch (e) {
+      this.s.questions[i] = before;
+      throw e;
+    }
   }
 
   private end(q: Kept, why: Ended): void {
@@ -599,7 +628,7 @@ export class PinBoard {
 
   /** The person's answer; a private one, or one in words of their own (null), is not kept. */
   answered(id: string, answer: QuestionAnswer | null, delivery: "sending" | "delivered"): void {
-    this.change(id, (q) => {
+    this.act(id, (q) => {
       // The agent has an answer, or was told there is none: this one replaces it.
       if (q.delivery === "delivered" || q.state === "declined") q.replaces = true;
       q.state = "answered";
@@ -642,7 +671,7 @@ export class PinBoard {
   }
 
   private shut(id: string, state: "declined" | "withdrawn", news: boolean): void {
-    this.change(id, (q) => {
+    this.act(id, (q) => {
       q.state = state;
       q.closed = false;
       q.closedAt = this.now();
@@ -669,7 +698,7 @@ export class PinBoard {
     if (closed.length <= MAX_CLOSED) return;
     const gone = new Set(closed.slice(MAX_CLOSED));
     this.s.questions = this.s.questions.filter((q) => !gone.has(q));
-    this.save();
+    this.note();
   }
 
   /** Each pin's message in a new timeline, for the mod's scroll and its Pin button; none found: no id. */
@@ -683,6 +712,15 @@ export class PinBoard {
       moved = true;
     }
     return moved;
+  }
+
+  /** Saves what has happened already: a disk that is full must not undo it, or stop what comes after it. The next save has it. */
+  private note(): void {
+    try {
+      this.save();
+    } catch (e) {
+      this.log(`could not save the pins: ${(e as Error).message}`);
+    }
   }
 
   private save(): void {

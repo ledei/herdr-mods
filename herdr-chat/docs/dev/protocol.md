@@ -941,7 +941,7 @@ pins.questions: {                 // newest first. Missing: an older host, so no
   earlier: boolean;               // asked in another session than the one open now: no answer is sent
   closed: boolean;                // closed in the chat only (`pin_close`): the agent still waits
   private: boolean;               // the answer is never stored (below)
-  answer?: { answers: Record<string, string | string[]> } | { value: string } | { confirmed: boolean }; // the last one
+  answer?: { answers: Record<string, string | string[]> } | { value: string } | { confirmed: boolean }; // the last one; missing: `private`, or edited in the queue
   delivery?: "sending" | "delivered" | "undelivered";  // state "answered"
   closedAt?: number;              // answered and delivered, declined or withdrawn
 }[]
@@ -962,6 +962,10 @@ pins.questions: {                 // newest first. Missing: an older host, so no
 - **`private`:** the answer to an `input`, an `editor`, an MCP server's form or a question Codex marks secret can be a
   password. It is in no pins file and no log, and `answer` is never set. In time, it goes to the agent and nowhere else.
   Too late, it goes as a message like any other, so it stands in the chat; undelivered, the person writes it again.
+- **A pins file that can't be written** (a full disk, no permission; the log says why). What an agent waits for always
+  works: a new question is a dialog with the adapter's id and not in `pins.questions`, and an answer, "Don't answer" and
+  Stop do what they do. What would go as a message, `pin_decline` of a question nobody waits for, `pin_ask` and
+  `pin_withdraw` are an error that says why, and nothing is sent or changed. A `questions` that is no list counts as none.
 - The questions belong to the chat, as the poster does: the same session opened in another chat (`take_over`) has none of them.
 - No state dir (`pins: null`): questions are dialogs as before, with the adapter's id.
 
@@ -994,16 +998,19 @@ In `pin_answer`:
 | `too_late` | the agent stopped waiting and `late` wasn't set | keep it, show the warning; a new press sends it with `late` |
 | `earlier` | asked in another session | keep it |
 | `closed` | answered already (in the chat, or on its way), declined or withdrawn, and no `change` | drop it |
-| `undelivered` | it could not go now (the session is open in the terminal UI, …) | kept with the question, except for a `private` one: keep it |
+| `undelivered` | it could not go now (the session is open in the terminal UI, …) | kept with the question when that has an `answer`; else keep it |
 
 `dialog_answer` on a question goes through the same record: an answer in the chat and one in the pin at the same moment
-reach the agent once, and the second is an error ("no longer open"; "too late" when the agent stopped waiting).
+reach the agent once, and the second is an error ("no longer open"; "too late" when the agent stopped waiting, with
+the way out: the Pinned card, or the chat while the screen doesn't show the pin's questions).
 `cancelled: true` is `pin_decline`. Only the mod can answer a question; `permission` takes any client, as before.
 
 **In the queue.** An answer that waits there keeps its question. Moved or sent now: still its answer. Deleted, or
 Stop: `undelivered`, and its text does not go to the composer (it is with the question). `queue_edit` gives the text
 back with `questions: string[]`, the questions it answers, now `undelivered`; the mod's `send` can pass those `questions`
-along, and the edited message then counts as their answer. The words of an edited one are the person's own: Stop gives
+along, and the edited message then counts as their answer. With another text than `queue_edit` gave, the host can't tell
+what the answer is now: the question is `answered` without an `answer`, and undelivered, `again` is refused
+(`undelivered`, "write it again") as for a `private` one. The words of an edited one are the person's own: Stop gives
 them back to the composer like any other queued message (`abort`'s `restored`).
 
 ### The agent's side

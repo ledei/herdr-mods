@@ -293,7 +293,7 @@ export class Chat {
   constructor(opts: ChatOptions) {
     this.opts = opts;
     this.adapter = opts.adapter;
-    if (opts.stateDir) this.pins = new PinBoard(join(opts.stateDir, "pins", `${opts.chat}.json`));
+    if (opts.stateDir) this.pins = new PinBoard(join(opts.stateDir, "pins", `${opts.chat}.json`), undefined, opts.log);
     this.timeline = this.newTimeline();
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log,
       opts.stateDir ? new Pictures(join(opts.stateDir, "pictures"), opts.cwd, opts.log) : null);
@@ -1159,8 +1159,12 @@ export class Chat {
     if (d.method !== "permission" && this.pins && this.state.phase !== "starting") {
       const { id: _, method: kind, ...body } = d;
       const secret = kind === "input" || kind === "editor" || (ask.kind === "questions" && ask.private === true);
-      id = d.id = this.pins.ask({ kind, ...body }, { asked: "wait", session: this.sessionKey(), private: secret, timeoutAt: ask.timeoutAt, ...this.near() });
-      this.askIds.set(id, ask.id);
+      try {
+        id = d.id = this.pins.ask({ kind, ...body }, { asked: "wait", session: this.sessionKey(), private: secret, timeoutAt: ask.timeoutAt, ...this.near() });
+        this.askIds.set(id, ask.id);
+      } catch (e) {
+        this.opts.log(`a question is only in the chat, the pin could not save it: ${errText(e)}`); // the agent waits: it is always shown
+      }
     }
     if (ask.timeoutAt !== undefined) {
       d.timeoutAt = ask.timeoutAt;
@@ -1641,7 +1645,7 @@ export class Chat {
 
   dialogAnswer(args: { dialog?: string; value?: unknown; confirmed?: unknown; cancelled?: unknown; choice?: unknown; message?: unknown; answers?: unknown }, from: OpFrom): Record<string, never> {
     const id = String(args.dialog ?? "");
-    const late = () => new Error(`That dialog is no longer open: too late, ${this.agent} stopped waiting. Answer it in the Pinned card.`);
+    const late = () => new Error(`That dialog is no longer open: too late, ${this.agent} stopped waiting. ${this.pins?.question(id) && showsQuestions(this.opts.appHome) ? "Answer it in the Pinned card." : "Write it in the chat."}`);
     const d = this.dialogs.find((x) => x.id === id);
     if (!d) throw this.pins?.question(id)?.state === "open" ? late() : new Error("That dialog is no longer open");
     if (d.method !== "permission") Chat.personOnly(from, "Answering a question");
@@ -1657,7 +1661,7 @@ export class Chat {
   private answerDialog(d: Dialog, a: AskAnswer): boolean {
     const agent = this.requireAgent();
     const ask = this.askIds.get(d.id);
-    // Saved before the agent hears it: one that can't be saved isn't sent, so it can't be sent twice.
+    // Noted before the agent hears it: after a host that died in between, it isn't an open question to answer once more.
     if (ask !== undefined && "cancelled" in a) this.pins!.decline(d.id, false);
     else if (ask !== undefined) this.pins!.answered(d.id, a as QuestionAnswer, "sending");
     const heard = agent.answer(ask ?? d.id, a) !== false;

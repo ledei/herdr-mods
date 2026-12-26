@@ -2,7 +2,7 @@
 // What must never happen: a question is lost, an answer reaches the agent twice, or it lands in another conversation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -336,6 +336,12 @@ async function lateQuestion(o: Parameters<typeof rig>[0] = {}) {
   return { r, id };
 }
 const tick = () => new Promise((ok) => setTimeout(ok, 5));
+/** The pins file can't be written, or can again. */
+const writable = (r: Rig, yes: boolean) => {
+  const dir = join(r.dir, "state", "pins");
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, yes ? 0o700 : 0o500);
+};
 
 test("a question gets the chat's own id, in the card and in the pin; the agent's ids may repeat after a restart", async () => {
   const r = await rig();
@@ -972,6 +978,96 @@ test("what an agent asks while it starts, and every question without a state dir
   assert.deepEqual([s.chat.state.dialog?.id, s.chat.state.dialogsPending, s.questions()], ["trust", 1, []], "the one with a time limit was settled by the agent itself");
   await s.op("dialog_answer", { dialog: "trust", confirmed: true });
   assert.deepEqual(s.answers, [["trust", { confirmed: true }]]);
+});
+
+test("a pins file that can't be written: a new question is a card as before, its answer arrives, and the log says why", async () => {
+  const r = await rig();
+  r.run();
+  writable(r, false);
+  r.host.emit({ type: "ask", ask: { ...drink, id: "1" } });
+  assert.equal(r.chat.state.dialog?.id, "1");
+  assert.deepEqual(r.questions(), [], "nothing half kept");
+  assert.ok(r.logged.some((l) => /EACCES/.test(l)), r.logged.join("\n"));
+  assert.ok(!r.logged.join().includes("Tea"), "the question is not in the log");
+  await r.op("dialog_answer", { dialog: "1", answers: { q0: "Tea" } });
+  assert.deepEqual([r.answers, r.chat.state.dialog], [[["1", { answers: { q0: "Tea" } }]], null]);
+  r.host.emit({ type: "ask", ask: { ...drink, id: "2" } });
+  r.gone.add("2");
+  await assert.rejects(r.op("dialog_answer", { dialog: "2", answers: { q0: "Tea" } }), /too late.*Write it in the chat/, "the pin doesn't have it");
+  writable(r, true);
+  assert.match(r.ask("3"), /^q-/, "the next one is kept again");
+});
+
+test("the pins file can't be written while a card is open: the answer arrives once, in the chat or in the pin", async () => {
+  const r = await rig();
+  r.run();
+  const a = r.ask("1"), b = r.ask("2"), no = r.ask("3"), dropped = r.ask("4");
+  r.gone.add("4");
+  writable(r, false);
+  await r.op("dialog_answer", { dialog: a, answers: { q0: "Tea" } });
+  assert.equal((await r.tea(b)).results[0].result, "answered");
+  await r.op("pin_decline", { question: no });
+  assert.equal((await r.tea(dropped)).results[0].result, "too_late");
+  const tea = { answers: { q0: "Tea" } };
+  assert.deepEqual(r.answers, [["1", tea], ["2", tea], ["3", { cancelled: true }]]);
+  assert.deepEqual([r.q(a).delivery, r.q(b).delivery, r.q(no).state, r.q(dropped).state, r.chat.state.dialog], ["delivered", "delivered", "declined", "open", null]);
+  assert.ok(r.logged.some((l) => /EACCES/.test(l)));
+});
+
+test("the pins file can't be written: Stop stops at the first press, a turn ends, and the next message goes", async () => {
+  const r = await rig();
+  r.run();
+  const late = r.ask("0");
+  r.settle();
+  r.run();
+  await r.tea(late, { late: true });
+  const id = r.ask("1");
+  writable(r, false);
+  await r.op("abort");
+  assert.deepEqual([r.answers.at(-1), r.chat.state.phase, r.chat.state.dialog], [["1", { cancelled: true }], "idle", null], "the run is stopped");
+  assert.deepEqual([r.q(id).ended, r.q(late).delivery], ["stopped", "undelivered"]);
+  const n = r.prompts.length;
+  await r.op("send", { text: "go on" });
+  assert.equal(r.prompts.length, n + 1);
+  r.run();
+  r.echo();
+  writable(r, true);
+  const b = r.ask("2");
+  writable(r, false);
+  r.settle();
+  assert.deepEqual([r.q(b).ended, r.chat.state.phase], ["turn", "idle"]);
+});
+
+test("the pins file can't be written: a late answer is refused with the reason, not sent, and can go afterwards", async () => {
+  const { r, id } = await lateQuestion();
+  writable(r, false);
+  await assert.rejects(r.tea(id, { late: true }), /EACCES/);
+  await assert.rejects(r.op("pin_decline", { question: id }), /EACCES/);
+  await assert.rejects(r.op("pin_ask", { text: "Which colour?" }, AGENT), /EACCES/);
+  assert.deepEqual([r.prompts, r.questions().length, r.q(id).state, r.q(id).delivery, r.q(id).answer], [[], 1, "open", undefined, undefined], "as it was");
+  assert.equal(r.chat.state.pins!.unseen, 0);
+  writable(r, true);
+  assert.equal((await r.tea(id, { late: true })).results[0].result, "sent");
+  assert.equal(r.prompts.length, 1);
+});
+
+test("too late in the chat: it points to the Pinned card only when that shows the question", async () => {
+  for (const [screen, where] of [[NEW_SCREEN, "Answer it in the Pinned card."], [OLD_SCREEN, "Write it in the chat."], [null, "Write it in the chat."]] as const) {
+    const { r, id } = await lateQuestion({ screen });
+    await assert.rejects(r.op("dialog_answer", { dialog: id, answers: { q0: "Tea" } }), (e: Error) => e.message.endsWith(`too late, Agent stopped waiting. ${where}`));
+  }
+});
+
+test("a pins file whose questions are no list: the host starts, the poster is there, and a new question is kept", async () => {
+  for (const questions of [{ "q-1": {} }, "none", 3, null]) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pin-host-")));
+    mkdirSync(join(dir, "state", "pins"), { recursive: true });
+    writeFileSync(join(dir, "state", "pins", "c.json"), JSON.stringify({ poster: "# Goal", rev: 4, questions }));
+    const r = await rig({ dir });
+    assert.deepEqual([r.questions(), r.chat.state.pins!.poster], [[], "# Goal"]);
+    r.run();
+    assert.equal(r.q(r.ask("1")).state, "waiting");
+  }
 });
 
 test("the start note is given to an agent only in a chat that has a pin", async () => {
