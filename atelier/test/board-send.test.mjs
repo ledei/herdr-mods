@@ -3,7 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { fake } from "./go/clock.mjs";
+import path from "node:path";
+import { SOURCE, fake } from "./go/clock.mjs";
+import { NATIVE, browser, noChrome, serve, until } from "./newpill/shell.mjs";
+import { CHANGE, drawing } from "./board-send/drawing.mjs";
 import { validateName } from "../../swarm/lib/store.mjs";
 import { LOOKS, check, createSends } from "../shell/board-send.js";
 
@@ -163,4 +166,123 @@ test("what doesn't count as a step is the server's own list of reads, but for wa
   const reads = JSON.parse(/const READ_OPS = (\[.*?\]);/.exec(src)[1].replaceAll("'", '"'));
   assert.ok(reads.includes("wait"));
   assert.deepEqual([...LOOKS].sort(), reads.filter((op) => op !== "wait").sort());
+});
+
+const M = "Main.dc.html", O = "Other.dc.html", FAR = "Far.dc.html", BAD = "Bad.dc.html";
+/** The shell on a canvas with two drawings side by side, one on another page and one that sends by itself; its clock is turned by hand. */
+async function shell(t, { json, hash = "" } = {}) {
+  const at = (x, page, js) => ({ x, y: 0, page, html: drawing(js) });
+  const s = await serve(t, { pages: [{ id: "one", name: "One" }, { id: "two", name: "Two" }], boards: { [M]: at(0, "one"), [O]: at(450, "one"), [BAD]: at(900, "one", `setInterval(() => give(), 50);`), [FAR]: at(0, "two") } });
+  if (json) { const f = path.join(s.dir, "canvas.json"); fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, "utf8")), ...json })); }
+  const b = await browser(t);
+  const v = await b.open(hash ? { ...s, d: s.d, id: s.id + hash } : s, { width: 1500, before: NATIVE + SOURCE });
+  const inB = (file, e) => until(async () => [await v.inBoard(file, e)], `${file} answers`).then(([r]) => r);
+  return {
+    s, b, v, inB,
+    sent: () => v.ev(`__posts.filter((m) => m.type === "quest-send")`),
+    got: (file = M) => inB(file, "got"),
+    plays: () => v.ev(`document.querySelector(".lbl .play[data-on=true]")?.closest(".lbl").dataset.file ?? null`),
+    async play(file) { await v.ev(`document.querySelector('.lbl[data-file="${file}"] .play').click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`); await until(async () => (await this.plays()) === file, `${file} plays`); await until(() => v.inBoard(file, "!!window.give"), `${file} runs`); },
+    async design() { await v.ev(`document.querySelector('[data-tool="select"]').click()`); await until(async () => (await this.plays()) === null, "nothing plays"); },
+    /** Gives a send in that board and waits until it was heard: by the app, or as a no in the board. */
+    async give(file = M, more = {}) {
+      const id = crypto.randomUUID(), n = (await this.sent()).length;
+      await inB(file, `give(${JSON.stringify(id)}, ${JSON.stringify(more)})`);
+      return until(async () => (await this.got(file)).find((m) => m.id === id) ?? (await this.sent())[n], "the send is heard");
+    },
+    answer: (ref, ok, why) => v.ev(`__atelierSent(${JSON.stringify(ref)}, ${JSON.stringify(ok)}, ${JSON.stringify(why ?? null)})`),
+    cmd: (op, args) => s.post("/__agent/cmd", { canvas: s.id, op, args: { board: M, ...args } }),
+  };
+}
+
+test("in the shell", { skip: noChrome, timeout: 180000 }, async (t) => {
+  const x = await shell(t), { v, inB, sent, got, answer, plays, cmd } = x;
+  const quiet = () => v.ev("__tick(2100)");
+
+  await t.test("a board that sends by itself sends nothing while the canvas is only looked at", async () => {
+    await until(async () => (await got(BAD)).length > 3, "it has been told no");
+    assert.deepEqual([...new Set((await got(BAD)).map((m) => `${m.ok} ${m.why}`))], ["false Only the drawing that plays can send changes"]);
+    assert.deepEqual(await sent(), []);
+  });
+  await t.test("what the played board sends goes to the app, and the board hears the panel's yes", async () => {
+    await x.play(M);
+    const m = await x.give(M, { text: "hi", swarmId: "other" });
+    assert.deepEqual(Object.keys(m).sort(), ["at", "changes", "ref", "type", "v"]);
+    assert.deepEqual([m.v, m.changes], [3, [CHANGE]]);
+    assert.ok(Math.abs(Date.now() - m.at) < 5000);
+    assert.equal((await got()).some((g) => g.ok), false, "not before the panel answers");
+    assert.equal(await answer(m.ref, true), true);
+    const yes = await until(async () => (await got()).find((g) => g.ok), "the yes");
+    assert.match(yes.id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual((await got(O)), [], "no other board hears it");
+  });
+  await t.test("a second board on the screen can't send while the first one plays", async () => {
+    assert.match((await x.give(O)).why, /drawing that plays/);
+    assert.match((await x.give(M, { v: "3" })).why, /version/);
+  });
+  await t.test("a hidden page refuses because it is hidden, and an answer still reaches the board there", async () => {
+    const m = await x.give(M);
+    await v.ev(`Object.defineProperty(document, "hidden", { configurable: true, value: true })`);
+    try {
+      await answer(m.ref, false, "No quest is open");
+      await until(async () => (await got()).find((g) => g.why === "No quest is open"), "the panel's own reason");
+      assert.match((await x.give(M)).why, /not on the screen/);
+    } finally { await v.ev("delete document.hidden"); }
+  });
+  await t.test("an agent's press sends nothing, nor does anything for 2 seconds after it", async () => {
+    const n = (await sent()).length;
+    assert.equal(await v.ev("document.hidden"), false, "shown: that isn't why");
+    const r = await cmd("play", { steps: [{ do: "click", selector: "#send" }] });
+    assert.equal(r.result?.steps?.[0]?.ok, true, JSON.stringify(r));
+    assert.match((await until(async () => (await got()).find((g) => g.id === "pressed"), "the press was heard")).why, /agent/);
+    await v.ev("__tick(1900)");
+    assert.match((await x.give(M)).why, /agent/, "1.9 s after");
+    await v.ev("__tick(200)");
+    assert.equal((await sent()).length, n);
+    const m = await x.give(M);
+    assert.equal(m.type, "quest-send", `2.1 s after: ${JSON.stringify(m)}`);
+    await answer(m.ref, true);
+  });
+  await t.test("a wait counts as a step while it runs and after it; a look doesn't", async () => {
+    await quiet();
+    await cmd("digest", {});
+    const m = await x.give(M);
+    assert.equal(m.type, "quest-send", JSON.stringify(m));
+    await answer(m.ref, true);
+    await inB(M, `document.querySelector("#send").animate([{ opacity: 1 }, { opacity: 0.9 }], 1500)`);
+    const wait = cmd("wait", { timeoutMs: 4000 });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.match((await x.give(M)).why, /agent/, "while it waits");
+    await wait;
+    assert.match((await x.give(M)).why, /agent/, "just after");
+    await quiet();
+  });
+  await t.test("a board that was loaded again hears nothing of what it sent before", async () => {
+    for (const how of ["location.reload()", null]) {
+      await until(() => inB(M, "!!window.give"), "the drawing runs");
+      const m = await until(async () => { const r = await x.give(M); return r.type && r; }, "a send goes out");
+      const loads = await inB(M, `performance.timeOrigin`);
+      if (how) await inB(M, `setTimeout(() => ${how}, 10)`); else fs.writeFileSync(path.join(x.s.dir, M), drawing("/* changed */"));
+      await until(async () => (await v.inBoard(M, "performance.timeOrigin")) !== loads && (await v.inBoard(M, "document.readyState")) === "complete", "it was loaded again");
+      await new Promise((r) => setTimeout(r, 300));
+      await answer(m.ref, true);
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual((await got()).filter((g) => g.ok), [], how ?? "a changed file");
+      await quiet();
+    }
+  });
+  await t.test("no answer in 5 seconds is a no, and a late yes is dropped", async () => {
+    await until(async () => (await plays()) === M, "it still plays");
+    const m = await until(async () => { const r = await x.give(M); return r.type && r; }, "a send goes out");
+    await v.ev("__tick(5000)");
+    assert.match((await until(async () => (await got()).at(-1), "the no")).why, /did not answer/);
+    assert.equal(await answer(m.ref, true), false);
+    assert.equal(await answer("nobody's", true), false);
+    assert.equal((await got()).some((g) => g.ok), false);
+  });
+  await t.test("without Herdr around it, the answer is no at once", async () => {
+    await v.ev(`window.__kit = window.webkit; delete window.webkit`);
+    try { assert.match((await x.give(M)).why, /Herdr/); } finally { await v.ev(`window.webkit = window.__kit`); }
+  });
+  assert.deepEqual(await v.ev("__errs"), []);
 });

@@ -34,7 +34,7 @@ async function shrink(blob, w, h) {
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
 /** layer: the transformed layer; onChange(kind, board): 'live' | 'errors' | 'swapped' | 'painted' | 'esc' (pressed in a board)
- *  | 'play' (its strip's Play pill) | 'follow' (where the elements an agent marked are now). */
+ *  | 'play' (its strip's Play pill) | 'follow' (where the elements an agent marked are now) | 'send' (board-send.js). */
 // Each board frame gets its own origin, <key>.localhost on the boards port (it resolves to loopback), so one board's
 // script cannot reach into another's frame and post as it. key: the board's file, plus the version for a variant.
 // atelierd serves a board's document only on the origin made for it (server/boards.mjs boardLabel, the same hash).
@@ -78,7 +78,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
       for (const q of askQ.filter((q) => q.b === b)) { askQ.splice(askQ.indexOf(q), 1); q.fail('the board was unloaded'); }
     }
     for (const r of next.values()) if (!all.has(r.file)) {
-      all.set(r.file, { ...r, label: stem(r.file), frame: null, booted: false, loaded: null, pinned: 0, asked: 0, agents: 0, errors: [], thumbUrl: null, needThumb: true, thumbFails: 0, el: null, lbl: null });
+      all.set(r.file, { ...r, label: stem(r.file), frame: null, booted: false, loaded: null, loads: 0, ready: false, pinned: 0, asked: 0, agents: 0, errors: [], thumbUrl: null, needThumb: true, thumbFails: 0, el: null, lbl: null });
     }
   }
   function place(b) {
@@ -269,6 +269,8 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     f.title = b.label;
     f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals'); // never navigates the shell
     b.frame = f; b.booted = false;
+    // A board loaded again, also by itself, keeps its frame and its window: only loads tells the two apart (tell).
+    f.addEventListener('load', () => { if (b.frame === f && f.getAttribute('src')) { b.loads++; b.ready = true; } });
     watchLoad(b);
     b.el.append(f);
     loadQ.push(b);
@@ -303,7 +305,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     const end = b.endLoad;
     b.endLoad = null;
     b.frame.remove();
-    b.frame = null; b.booted = false; b.loaded = null; b.pinned = 0;
+    b.frame = null; b.booted = false; b.loaded = null; b.loads++; b.ready = false; b.pinned = 0;
     if (b.page !== page) b.el?.remove(); // a held board off this page goes with its frame
     mark(b);
     onChange('live', b);
@@ -311,7 +313,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
   }
   function reload(b) {
     if (!b.frame) return;
-    b.booted = false; mark(b);
+    b.booted = false; b.loads++; b.ready = false; mark(b);
     watchLoad(b);
     reloads++;
     b.frame.src = srcOf(b);
@@ -325,6 +327,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     if (!b || e.origin !== originOf(b)) return;
     if (m.__atelier === 'res') { const w = waiting.get(m.id); if (w) { waiting.delete(m.id); w.done(m); } return; }
     if (m.__atelier === 'esc') return onChange('esc', b);
+    if (m.__atelier === 'send') return onChange('send', b, m);
     if (m.__atelier !== 'event') return;
     if (m.type === '__dc_booted') {
       b.booted = true; b.endLoad?.(); mark(b); onChange('live', b);
@@ -332,6 +335,8 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     } else if (m.type === 'follow') onChange('follow', b, m.places);
     else if (m.type === '__dc_render_errors' && Array.isArray(m.errors)) setErrors(b, m.errors, b.consoleErr);
   });
+  /** One message to that board, unless it was loaded again since loads. */
+  function tell(b, loads, m) { if (b.frame && b.loads === loads) b.frame.contentWindow.postMessage(m, originOf(b)); }
   // Render errors (pushed by the bridge) and console errors (read with status once it booted), up to 10.
   function setErrors(b, render = [], consoleErr = []) {
     b.consoleErr = consoleErr;
@@ -457,7 +462,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
   }
 
   return {
-    setBoards, showPage, move, bounds, budget, extra, visible, ask, wantThumbs, thumbReady, thumbFailed, retryThumb, fileChanged, zoomed, setPlaying,
+    setBoards, showPage, move, bounds, budget, extra, visible, ask, tell, wantThumbs, thumbReady, thumbFailed, retryThumb, fileChanged, zoomed, setPlaying,
     get: (file) => all.get(file) || null,
     shown: () => shown,
     painted: () => visible().every((b) => b.missing || b.painted),

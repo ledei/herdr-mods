@@ -17,6 +17,7 @@ import { createMarks } from './marks.js';
 import { ROOM, createPills } from './pills.js';
 import { createMoves } from './moves.js';
 import { clock } from './clock.js';
+import { LOOKS, createSends } from './board-send.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
@@ -40,6 +41,7 @@ let variants = null; // T9: variant groups, prop variants, compare, the Versions
 let marks = null; // what agents draw to show the person something (atelier_mark)
 let pills = null; // new boards you can't see, and the way back after an agent moved the view
 let turns = null; // whose turn it is to move the view: agents wait for the person's hand
+let sends = null; // what the drawing that plays hands to the Quest panel
 let capture = null; // T12: marked screenshots, recordings, elements: the tray that goes with the next prompt
 let page; // undefined until the first page is shown; null on a canvas without pages
 const cams = new Map(); // page → camera, so a page comes back where it was left
@@ -640,17 +642,18 @@ async function command(ev) {
   if (ev.op === 'turn') return takeTurn(ev);
   if (ev.op === 'frames') return capture.frames(ev); // atelier_record live: native frames
   const { board, ...args } = ev.args && typeof ev.args === 'object' ? ev.args : {};
-  let out;
+  let out, stepped = null;
   try {
     if (ev.op === 'draw') { out = { id: ev.id, result: await marks.add(args) }; return; }
     const b = typeof board === 'string' ? boards.get(board) : null;
     if (!b) throw new Error(board ? `no board ${board} on this canvas` : 'args.board is required');
     const ms = Number.isFinite(ev.ms) ? Math.min(Math.max(ev.ms, 1), 60000) : 15000; // the server stops waiting after ms
+    if (!LOOKS.includes(ev.op)) stepped = sends.step(b.file);
     const r = await boards.ask(b, ev.op, args, { pin: true, ms });
     out = { id: ev.id, result: r && typeof r === 'object' && !Array.isArray(r) ? { ...r, runner: RUNNER } : r };
     if (['play', 'state', 'wait'].includes(ev.op)) refreshOutline(b); // an agent's steps change the board under the outline
     if (ev.op === 'wait' && board === played.board && typeof r?.settled === 'boolean' && played.settled !== r.settled) { played.settled = r.settled; queueView(); }
-  } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally { api.json('POST', '/__agent/result', out).catch(() => {}); }
+  } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally { stepped?.(); api.json('POST', '/__agent/result', out).catch(() => {}); }
 }
 // ---------- agents that move the view (moves.js) ----------
 // Two trips: here a move, or a picture of the view, waits until it is free. atelierd then looks at the pause, a Take back
@@ -840,6 +843,7 @@ async function main() {
       if (kind === 'esc') esc();
       if (kind === 'play') playPill(b, e);
       if (kind === 'follow') marks.moved(b, e);
+      if (kind === 'send') sends.send(b, e);
       if (kind === 'swapped' || kind === 'live') marks.follow(b);
       if (kind === 'errors') { if (sel.boards.has(b.file)) errorCard(b); queueView(); }
       if (kind === 'swapped' || (kind === 'live' && b.booted)) { refreshOutline(b); comments.refresh(b); scope.refresh(b); layers.refresh(b.file); inspector.refresh(b.file); }
@@ -848,6 +852,9 @@ async function main() {
       if (kind === 'painted' && document.body.dataset.state === 'starting' && boards.painted()) ready();
     },
   });
+  sends = createSends({ clock, toApp: post, tell: boards.tell,
+    state: () => ({ app: Boolean(window.webkit?.messageHandlers?.atelierShell), hidden: document.hidden, playing: tool === 'none' ? played.board : null, page }) });
+  window.__atelierSent = sends.answered; // the mod: the Quest panel's answer
   const shown = () => page;
   turns = createMoves({
     clock, page: shown, showPage, selection, reselect, changed: () => pills?.update(),
