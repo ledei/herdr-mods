@@ -1170,6 +1170,7 @@ export default class HerdrChat extends View {
     this.syncProviderChange(cx);
     this.syncPanePublish();
     this.syncSideChat(cx);
+    this.syncQuestions();
     // A permission or questions card leaves the keyboard in the composer
     // (number keys, Enter and Esc answer while it's empty).
     const dialogChanged = this.dialog.sync(s.dialog);
@@ -1188,6 +1189,11 @@ export default class HerdrChat extends View {
     if (!samePlan(this.planShown, s.plan)) this.planOpen = false;
     if (!runningTasks(s).length) this.tasksOpen = false;
     this.planShown = s.plan;
+  }
+
+  // The pin's questions have their fields before anything draws them.
+  syncQuestions() {
+    this.pinCard.questions.sync();
   }
 
   // ---- ops ------------------------------------------------------------------------

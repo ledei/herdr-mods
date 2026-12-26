@@ -104,8 +104,8 @@ class FakeTextareaState {
 class FakeInput extends FakeTextareaState {
   static new(o) { return new FakeInput(o); }
   set_value(v) { super.set_value(v); this.emit("change", {}, mkcx()); }
-  type(v) { this._value = v; this.emit("change", {}, mkcx()); }
 }
+FakeTextareaState.prototype.type = function (v) { this._value = v; this.emit("change", {}, mkcx()); };
 
 const STUB_EXPORTS = {
   "gpui-kit": `
@@ -140,9 +140,9 @@ const STUB_EXPORTS = {
     export const Popup = { new: () => globalThis.__makeEl() };
     export const Popover = { new: () => globalThis.__makeEl() };
     export const InputState = { new: (o) => globalThis.__FakeInput.new(o) };
-    export const Input = { new: () => globalThis.__makeEl() };
+    export const Input = { new: (state) => globalThis.__field(state) };
     export const TextareaState = globalThis.__FakeTA;
-    export const Textarea = { new: () => globalThis.__makeEl() };
+    export const Textarea = { new: (state) => globalThis.__field(state) };
     export const TextView = { markdown: (id, text) => globalThis.__makeEl().id(id).child(text), html: () => globalThis.__makeEl() };
     export const Scrollbar = { vertical: () => globalThis.__makeEl(), horizontal: () => globalThis.__makeEl() };
     export const SliderState = globalThis.__FakeSlider;
@@ -190,6 +190,7 @@ const STUB_EXPORTS = {
 };
 
 globalThis.__makeEl = el;
+globalThis.__field = (state) => { const e = el(); e.__node.state = state; return e; };
 globalThis.__FakeTA = FakeTextareaState;
 globalThis.__FakeInput = FakeInput;
 globalThis.__FakeSlider = class { static new() { return new this(); } on() {} release() {} };
@@ -318,4 +319,283 @@ test("pin questions: an older host has no Questions tab", () => {
   const c = open(v);
   assert.equal(byId(c, "pins-seg-questions"), undefined);
   assert.equal(number(v), null);
+});
+
+// ---------------------------------------------------------------- the Questions pane
+
+const pane = (v) => textOf(card(v));
+// The text field drawn for a question's part.
+const field = (v, id, k = "q0") => all(byId(card(v), `pins-other-${id}-${k}`) ?? { kids: [] }).find((n) => n.state)?.state;
+const type = async (v, id, text, k = "q0") => { const f = field(v, id, k); assert.ok(f, `a field for ${id} ${k}`); f.type(text); await settle(); };
+const pick = (v, id, i, k = "q0") => press(v, `pins-q-${id}-${k}-${i}`);
+const sent = (v) => ops(v, "pin_answer").flatMap((a) => a.answers);
+const WARN = /Claude Code no longer waits\. Your answer goes into the chat as a message\./;
+
+test("pin questions: what the agent waits for comes first, each group oldest first, with what was asked and when", () => {
+  const v = chat([
+    left("new-left", { at: Date.now() }),
+    q("new-wait", { at: 5000, item: "a1" }),
+    q("old-wait", { at: 2000 }),
+    left("old-left", { at: 1000, title: "t", questions: [part("q0", "old-left?", [], { options: [{ label: "Blue", description: "As the others", recommended: true }] })] }),
+  ]);
+  open(v);
+  const text = pane(v);
+  const order = ["The agent waits for this", "old-wait?", "new-wait?", "When you have time", "old-left?", "new-left?"].map((w) => text.indexOf(w));
+  assert.ok(order.every((n, i) => n >= 0 && (!i || n > order[i - 1])), `${order}`);
+  assert.match(text, /As the others/);
+  assert.match(text, /Just now/);
+  assert.match(text, /Asked \d\d:\d\d/);
+  const has = (id) => ({ no: Boolean(byId(card(v), `pins-no-${id}`)), show: Boolean(byId(card(v), `pins-show-${id}`)) });
+  assert.deepEqual(has("new-wait"), { no: true, show: true });
+  assert.deepEqual(has("old-wait"), { no: true, show: false }, "nothing to scroll to");
+  assert.deepEqual(has("new-left"), { no: false, show: false }, "one it never waited for has no no");
+});
+
+test("pin questions: Show in chat reveals the message before the question; a link opens through the chat's own opener", async () => {
+  const v = chat([q("a", { item: "a7", questions: [part("q0", "See [the plan](https://example.com/p) ![x](https://example.com/x.png) <img src=y>", ["Yes"])] })]);
+  open(v);
+  await press(v, "pins-show-a");
+  assert.deepEqual(v.reqs.at(-1), ["reveal", { item: "a7" }]);
+  const title = byId(card(v), "pins-qt-a-q0");
+  assert.doesNotMatch(textOf(title), /!\[x\]|<img/, "nothing is loaded and no HTML is read");
+  title.on.on_link_click("https://example.com/p", mkcx());
+  assert.deepEqual(v.reqs.at(-1), ["link", "https://example.com/p"]);
+});
+
+test("pin questions: two parts asked together are sent together, when both have an answer", async () => {
+  const two = q("a", { questions: [part("q0", "Day?", ["Mon", "Fri"]), part("q1", "Who?", ["Support", "All"], { multiSelect: true })] });
+  const v = chat([two]);
+  open(v);
+  await pick(v, "a", 0);
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [], "one part has no answer yet");
+  await pick(v, "a", 0, "q1");
+  await type(v, "a", "Sales", "q1");
+  assert.match(textOf(byId(card(v), "pins-send")), /Send 2 answers/);
+  await press(v, "pins-send");
+  assert.deepEqual(ops(v, "pin_answer"), [{ answers: [{ question: "a", answers: { q0: "Mon", q1: ["Support", "Sales"] } }] }]);
+});
+
+test("pin questions: one button sends all that are ready, in one op, and counts whole groups", async () => {
+  const two = q("two", { questions: [part("q0", "Day?", ["Mon"]), part("q1", "Who?", ["All"])] });
+  const v = chat([left("c"), left("b"), two]);
+  open(v);
+  assert.match(textOf(byId(card(v), "pins-send")), /Send answer/);
+  await pick(v, "two", 0);
+  await pick(v, "b", 1);
+  assert.match(textOf(byId(card(v), "pins-send")), /Send 1 of 4 answers/, "half a group counts nothing");
+  await pick(v, "two", 0, "q1");
+  assert.match(textOf(byId(card(v), "pins-send")), /Send 3 of 4 answers/);
+  await press(v, "pins-send");
+  assert.deepEqual(ops(v, "pin_answer").map((a) => a.answers.map((x) => x.question)), [["two", "b"]]);
+});
+
+test("pin questions: a pick and own words exclude each other where one is asked", async () => {
+  const v = chat([left("a")]);
+  open(v);
+  await pick(v, "a", 1);
+  await type(v, "a", "Red");
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [{ question: "a", answers: { q0: "Red" } }]);
+});
+
+test("pin questions: Pi's select, confirm, input and editor are answered in the pin, each in its own form", async () => {
+  const pi = (id, kind, o) => q(id, { kind, questions: undefined, title: `${id}?`, ...o });
+  const v = chat([
+    pi("edit", "editor", { prefill: "draft", private: true }),
+    pi("in", "input", { placeholder: "Branch name", private: true }),
+    pi("yes", "confirm", { message: "It can't be undone" }),
+    pi("sel", "select", { options: ["One", "Two"] }),
+  ]);
+  open(v);
+  assert.match(pane(v), /It can't be undone/);
+  assert.match(textOf(byId(card(v), "pins-send")), /Send answer/);
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [], "a prefilled editor nobody touched is not an answer");
+  await pick(v, "sel", 1, "v");
+  await pick(v, "yes", 1, "v");
+  await type(v, "in", " feature/x ", "v");
+  await type(v, "edit", "draft\n  more", "v");
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [{ question: "sel", value: "Two" }, { question: "yes", confirmed: false }, { question: "in", value: " feature/x " }, { question: "edit", value: "draft\n  more" }]);
+});
+
+test("pin questions: Don't answer says no; the list then says you didn't", async () => {
+  const v = chat([q("a")]);
+  open(v);
+  await press(v, "pins-no-a");
+  assert.deepEqual(ops(v, "pin_decline"), [{ question: "a" }]);
+  v.set([q("a", { state: "declined", closedAt: 5000 })]);
+  assert.match(pane(v), /Answered \| .*a\?.*You didn’t answer/);
+});
+
+test("pin questions: one the agent no longer waits for says the answer goes as a message, and only then is it sent late", async () => {
+  const v = chat([q("w"), q("e", { state: "open", ended: "turn" })]);
+  open(v);
+  assert.match(textOf(byId(card(v), "pins-card-e")), WARN);
+  assert.doesNotMatch(textOf(byId(card(v), "pins-card-w")), WARN);
+  assert.ok(byId(card(v), "pins-no-e"), "one it has stopped waiting for can still hear no");
+  await pick(v, "w", 0);
+  await pick(v, "e", 0);
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v).map((a) => [a.question, a.late ?? false]), [["w", false], ["e", true]]);
+  // One left with `pin ask` was never waited for.
+  const l = chat([left("l")]);
+  open(l);
+  assert.doesNotMatch(pane(l), WARN);
+  await pick(l, "l", 0);
+  await press(l, "pins-send");
+  assert.equal("late" in sent(l)[0], false);
+});
+
+test("pin questions: too late just before the press: nothing goes, the words stay, the warning shows, a new press sends it late", async () => {
+  const why = "Claude Code no longer waits for this answer. Sent now, it goes into the chat as a message.";
+  const v = chat([q("a")], { reply: (op, args) => (op === "pin_answer" ? { results: [{ question: "a", result: args.answers[0].late ? "sent" : "too_late", why }] } : {}) });
+  open(v);
+  await type(v, "a", "my own words");
+  await press(v, "pins-send");
+  assert.equal(field(v, "a").value(), "my own words");
+  assert.match(textOf(byId(card(v), "pins-card-a")), WARN);
+  assert.ok(pane(v).includes(why));
+  assert.equal(sent(v).length, 1, "it was not sent again by itself");
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v).at(-1), { question: "a", answers: { q0: "my own words" }, late: true });
+});
+
+test("pin questions: what each result does to the typed words", async () => {
+  for (const [result, keeps] of [["earlier", true], ["undelivered", true], ["closed", false]]) {
+    const v = chat([left("a")], { reply: (op) => (op === "pin_answer" ? { results: [{ question: "a", result, why: `why ${result}` }] } : {}) });
+    open(v);
+    await type(v, "a", "kept?");
+    await press(v, "pins-send");
+    assert.equal(field(v, "a").value(), keeps ? "kept?" : "", result);
+    assert.ok(pane(v).includes(`why ${result}`) || v.flashes.includes(`why ${result}`), `${result}: says why`);
+  }
+});
+
+test("pin questions: an op that fails keeps the words and says why, for an answer and for Don't answer", async () => {
+  const v = chat([q("a")], { reply: () => { throw new Error("the pins file can't be written"); } });
+  open(v);
+  await type(v, "a", "still here");
+  await press(v, "pins-send");
+  assert.equal(field(v, "a").value(), "still here");
+  assert.match(pane(v), /the pins file can't be written/);
+  await press(v, "pins-no-a");
+  assert.match(pane(v), /the pins file can't be written/);
+  assert.equal(field(v, "a").value(), "still here");
+});
+
+test("pin questions: two presses before the host answers send once", async () => {
+  let done;
+  const v = chat([left("a")], { reply: (op) => (op === "pin_answer" ? new Promise((r) => { done = r; }) : {}) });
+  open(v);
+  await pick(v, "a", 0);
+  byId(card(v), "pins-send").on.on_click({}, mkcx());
+  byId(card(v), "pins-send").on.on_click({}, mkcx());
+  await settle();
+  assert.equal(sent(v).length, 1);
+  done({ results: [{ question: "a", result: "sent" }] });
+});
+
+test("pin questions: the answered list holds the newest five, with what each became", () => {
+  const done = (id, o) => q(id, { state: "answered", delivery: "delivered", closedAt: o.closedAt, answer: { answers: { q0: `${id}-answer` } }, ...o });
+  const v = chat([
+    left("o"),
+    done("sending", { closedAt: undefined, delivery: "sending" }),
+    q("gone", { state: "withdrawn", closedAt: 900 }),
+    done("secret", { closedAt: 800, private: true, answer: undefined }),
+    done("edited", { closedAt: 700, answer: undefined }),
+    done("five", { closedAt: 600 }),
+    done("six", { closedAt: 100 }),
+  ]);
+  open(v);
+  const text = pane(v);
+  assert.match(text, /sending-answer.*On its way\./);
+  assert.match(text, /gone\?.*Not needed any more/);
+  assert.match(text, /secret\?.*Answered\. The answer isn’t kept\./);
+  assert.match(text, /edited\?.*Answered with your edited message\./);
+  assert.match(text, /five-answer/);
+  assert.doesNotMatch(text, /six-answer/);
+  const change = (id) => Boolean(byId(card(v), `pins-change-${id}`));
+  assert.deepEqual(["sending", "gone", "secret", "edited", "five"].map(change), [false, false, true, true, true]);
+});
+
+test("pin questions: one from another conversation says so, takes no answer and is not counted", () => {
+  const v = chat([left("b"), left("e", { earlier: true })]);
+  open(v);
+  assert.match(textOf(byId(card(v), "pins-card-e")), /Asked in another conversation\. Open that one to answer\./);
+  assert.equal(byId(card(v), "pins-q-e-q0-0"), undefined);
+  assert.equal(field(v, "e"), undefined);
+  assert.match(textOf(byId(card(v), "pins-seg-questions")), /Questions \| 1/);
+});
+
+test("pin questions: Change opens a question again with the old answer, and sends it as a change", async () => {
+  const v = chat([q("a", { state: "answered", delivery: "delivered", closedAt: 5, answer: { answers: { q0: "Green" } } })], { pins: { poster: "# Goal" } });
+  open(v);
+  v.pinCard.tab = "questions"; // where the person was when its last question closed
+  await press(v, "pins-change-a");
+  assert.match(textOf(byId(card(v), "pins-card-a")), WARN, "the agent waited for it once: it goes as a message");
+  assert.match(textOf(byId(card(v), "pins-seg-questions")), /Questions \| 1/);
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [{ question: "a", change: true, late: true, answers: { q0: "Green" } }]);
+});
+
+test("pin questions: Change left as it was is forgotten when the pin closes; a changed one is kept", async () => {
+  const rec = left("a", { state: "answered", delivery: "delivered", closedAt: 5, answer: { answers: { q0: "my words" } } });
+  const v = chat([rec], { pins: { poster: "# Goal" } });
+  open(v);
+  v.pinCard.tab = "questions";
+  await press(v, "pins-change-a");
+  v.pinCard.close(mkcx());
+  assert.equal(number(v), null);
+  open(v);
+  v.pinCard.tab = "questions";
+  await press(v, "pins-change-a");
+  await type(v, "a", "other words");
+  v.pinCard.close(mkcx());
+  assert.deepEqual(number(v), { n: "1", red: false });
+  open(v);
+  assert.equal(field(v, "a").value(), "other words");
+});
+
+test("pin questions: not delivered has Send again when the answer is kept, else the form again", async () => {
+  const un = (id, o) => q(id, { state: "answered", delivery: "undelivered", ...o });
+  const v = chat([un("p", { private: true }), un("ed", {}), un("k", { answer: { answers: { q0: "Green" } } })]);
+  open(v);
+  assert.match(textOf(byId(card(v), "pins-card-k")), /Green.*Not delivered\./);
+  assert.match(textOf(byId(card(v), "pins-card-k")), WARN);
+  assert.equal(field(v, "k"), undefined);
+  for (const id of ["p", "ed"]) {
+    assert.equal(byId(card(v), `pins-again-${id}`), undefined, id);
+    assert.ok(field(v, id), `${id}: the form again`);
+    assert.match(textOf(byId(card(v), `pins-card-${id}`)), /Not delivered\./);
+    assert.ok(byId(card(v), `pins-no-${id}`));
+  }
+  await press(v, "pins-again-k");
+  assert.deepEqual(sent(v), [{ question: "k", again: true, late: true }]);
+});
+
+test("pin questions: a private answer is warned about, goes only in pin_answer and is cleared after", async () => {
+  const v = chat([q("p", { kind: "input", questions: undefined, private: true, state: "open", ended: "restart" })]);
+  open(v);
+  assert.match(textOf(byId(card(v), "pins-card-p")), /no longer waits.*Also a password would show there\./);
+  await type(v, "p", "hunter2", "v");
+  const f = field(v, "p", "v");
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [{ question: "p", late: true, value: "hunter2" }]);
+  assert.equal(f.value(), "");
+  assert.doesNotMatch(JSON.stringify([v.flashes, v.logLines, v.reqs.filter(([op]) => op !== "pin_answer")]), /hunter2/);
+});
+
+test("pin questions: half-typed words stay through a closed pin, another question and a redraw, until the question leaves", async () => {
+  const v = chat([left("a")]);
+  open(v);
+  await type(v, "a", "half a sent");
+  const f = field(v, "a");
+  v.pinCard.close(mkcx());
+  v.set([left("b"), left("a")], { dialog: null });
+  open(v);
+  assert.equal(field(v, "a").value(), "half a sent");
+  v.set([left("b")]);
+  assert.equal(f.released, true);
 });

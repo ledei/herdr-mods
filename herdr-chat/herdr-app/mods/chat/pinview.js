@@ -27,6 +27,36 @@ export function questionCount(pins, reopened) {
 // Does an agent wait for one of them? Then the number is red.
 export const questionWaits = (pins) => (pins?.questions ?? []).some((q) => q.state === "waiting" && !q.earlier);
 
+// The pane's groups: what an agent waits for, what has time, each oldest first; then the newest five closed.
+export function questionGroups(pins, reopened) {
+  const all = pins?.questions ?? [];
+  const isOpen = (q) => openQuestion(q) || Boolean(reopened?.has(q.id));
+  const open = all.filter(isOpen).reverse(); // the host sends the newest first
+  const when = (q) => q.closedAt ?? Infinity; // one still on its way is the newest
+  return {
+    waits: open.filter((q) => q.state === "waiting"),
+    later: open.filter((q) => q.state !== "waiting"),
+    done: all.filter((q) => !isOpen(q)).sort((a, b) => when(b) - when(a) || b.at - a.at).slice(0, 5),
+  };
+}
+
+// A record as the parts of a form (questions.js). Pi's select, confirm, input and editor are one part, "v".
+export function formParts(q) {
+  if (q.kind === "questions") return q.questions ?? [];
+  const one = (o) => [{ id: "v", question: q.title, options: [], multiSelect: false, allowOther: false, ...o }];
+  if (q.kind === "select") return one({ options: (q.options ?? []).map((label) => ({ label })) });
+  if (q.kind === "confirm") return one({ options: [{ label: "Yes" }, { label: "No" }] });
+  return one({ allowOther: true, typed: true, multiline: q.kind === "editor", prefill: q.prefill, placeholder: q.placeholder || "Your answer…" });
+}
+
+// The kept answer, a text a part; null when none is kept.
+export function answerTexts(q) {
+  const a = q.answer;
+  if (!a) return null;
+  if (a.answers) return formParts(q).map((p) => [a.answers[p.id]].flat().filter(Boolean).join(", "));
+  return ["confirmed" in a ? (a.confirmed ? "Yes" : "No") : a.value];
+}
+
 // Per poster line, whether the agent changed it since the person looked (marks taken when the card opened).
 export function markedLines(poster, marks) {
   const set = new Set(marks ?? []);

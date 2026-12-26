@@ -7,7 +7,8 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon } from "./util.js";
-import { ago, lineMarkdown, markedLines, openQuestion, posterRows, questionCount, questionWaits, tabShown, unseenCount } from "./pinview.js";
+import { ago, lineMarkdown, markedLines, posterRows, questionWaits, tabShown, unseenCount } from "./pinview.js";
+import { PinQuestions } from "./questions.js";
 import { prose } from "./rich.js";
 
 const CARD_W = 340;
@@ -70,6 +71,7 @@ export class PinCard {
     this.dirty = false;
     this.h = 0; // the timeline's size (layout px)
     this.w = 0;
+    this.questions = new PinQuestions(v);
   }
 
   get pins() {
@@ -78,7 +80,7 @@ export class PinCard {
 
   // The open questions.
   count() {
-    return questionCount(this.pins);
+    return this.questions.count();
   }
 
   // ⌘⌥P and a click on the tab. A key opens at once (no motion on a keyboard action).
@@ -104,6 +106,7 @@ export class PinCard {
 
   close(cx) {
     if (this.ta) this.done(cx);
+    this.questions.closed();
     this.open = false;
     this.marks = [];
     this.under = this.over = false; // no move is seen over a card that is gone
@@ -370,7 +373,7 @@ export class PinCard {
         .child(div().text_size(11.5).text_color(t.muted).child(this.tab === "questions" ? "Answer when you like. What the agent waits for comes first."
           : this.tab === "messages" ? `Messages you or ${agent} pinned.` : `You and ${agent} both edit this. ${agent} reads it before each turn.`)))
       .child(this.segments(t, p))
-      .child(this.tab === "questions" ? this.questionsPane(t, p) : this.tab === "poster" ? this.posterPane(t, p, agent) : this.messagesPane(t, p, agent));
+      .child(this.tab === "questions" ? this.questionsPane(t) : this.tab === "poster" ? this.posterPane(t, p, agent) : this.messagesPane(t, p, agent));
     const joined = tab.left(x - TAB_W + 1).top(tabTop).opacity(enter ? 0 : 1).transition("opacity", { duration: OPEN_MS, easing: "ease-out" });
     return [card, joined];
   }
@@ -393,10 +396,9 @@ export class PinCard {
         seg("questions", "Questions", count ? String(count) : null, questionWaits(p))] : []);
   }
 
-  questionsPane(t, p) {
-    const open = (p.questions ?? []).filter((q) => openQuestion(q));
-    if (!open.length) return div().px(8).py(18).text_center().text_size(12.5).text_color(t.muted).child("No open questions.");
-    return v_flex().gap(12).children(open.map((q) => div().child(q.questions?.[0]?.question ?? q.title)));
+  questionsPane(t) {
+    const [list, footer] = this.questions.view(t, { agent: this.v.providerName(), md: (id, text) => this.md(id, { above: 0, below: 0 }, text) });
+    return v_flex().gap(12).min_h(0).child(scrolls("pins-questions", Math.max(120, this.h - 270), list)).children(footer);
   }
 
   posterPane(t, p, agent) {

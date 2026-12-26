@@ -7,24 +7,28 @@
 // card always shows what it will send.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon } from "./util.js";
 import { prose } from "./rich.js";
 import { SPACE } from "./space.js";
+import { answerTexts, formParts, lineMarkdown, openQuestion, partsOf, questionCount, questionGroups } from "./pinview.js";
 
 export class QuestionsForm {
-  constructor(questions, { onChange, focusComposer }) {
+  // `pin`: the question is one the pin keeps, so it has a second field for each text, drawn there. One field drawn
+  // in both places puts the caret by the one drawn last, so each has its own and they say the same.
+  constructor(questions, { onChange, focusComposer, pin = false }) {
     this.questions = questions;
     this.onChange = onChange;
     this.focusComposer = focusComposer;
     this.picked = new Map(); // question id → Set of option labels
-    this.others = new Map(); // question id → InputState ("Other")
+    this.others = new Map(); // question id → InputState ("Other"), the card's
+    this.pinned = new Map(); // question id → the pin's
+    this.written = new Set(); // question ids whose text the person wrote
     this.otherFocus = null; // the question id whose Other field has the keyboard
     questions.forEach((q, qi) => {
       this.picked.set(q.id, new Set());
       if (!q.allowOther) return;
-      const f = InputState.new({ placeholder: "Other…" });
-      f.on("change", (_e, cx) => this.otherChanged(q, cx));
+      const f = this.field(q);
       f.on("focus", (_e, cx) => {
         this.otherFocus = q.id;
         this.cur = { q: qi, i: this.optionCount(q) };
@@ -35,12 +39,83 @@ export class QuestionsForm {
         this.onChange?.(cx);
       });
       this.others.set(q.id, f);
+      if (pin) this.pinned.set(q.id, this.field(q));
     });
     this.cur = { q: 0, i: questions.length ? this.startRow(questions[0]) : 0 };
   }
 
+  field(q) {
+    const State = q.multiline ? TextareaState : InputState;
+    const f = State.new({ placeholder: q.placeholder ?? "Other…", ...(q.prefill != null ? { value: q.prefill } : {}) });
+    if (q.multiline) f.set_auto_grow(3, 12);
+    f.on("change", (_e, cx) => {
+      if (this.sharing) return; // set below, not typed
+      this.written.add(q.id);
+      this.share(q, f.value(), f);
+      this.otherChanged(q, cx);
+    });
+    return f;
+  }
+
+  // Both fields of a question say `text`.
+  share(q, text, from = null) {
+    this.sharing = true;
+    try {
+      for (const f of [this.others.get(q.id), this.pinned.get(q.id)]) if (f && f !== from && f.value() !== text) f.set_value(text);
+    } finally {
+      this.sharing = false;
+    }
+  }
+
   release() {
-    for (const f of this.others.values()) f.release();
+    for (const f of [...this.others.values(), ...this.pinned.values()]) f.release();
+  }
+
+  // A pick in the pin: the card's cursor stays where it is.
+  choose(q, n) {
+    this.setOrToggle(q, n);
+    this.onChange?.();
+  }
+
+  reset() {
+    for (const q of this.questions) {
+      this.picked.get(q.id).clear();
+      this.share(q, "");
+    }
+    this.written.clear();
+  }
+
+  // Sets the form to a kept answer (Change), or to nothing when none is kept.
+  seed(answer) {
+    this.reset();
+    if (!answer) return;
+    for (const q of this.questions) {
+      const given = "answers" in answer ? [answer.answers[q.id]].flat().filter(Boolean)
+        : ["confirmed" in answer ? (answer.confirmed ? "Yes" : "No") : answer.value];
+      const labels = new Set((q.options ?? []).map((o) => o.label));
+      for (const x of given) if (labels.has(x)) this.picked.get(q.id).add(x);
+      if (q.allowOther) this.share(q, given.filter((x) => !labels.has(x)).join(", "));
+      this.written.add(q.id);
+    }
+  }
+
+  snapshot() {
+    return JSON.stringify(this.questions.map((q) => [[...this.picked.get(q.id)], this.others.get(q.id)?.value() ?? ""]));
+  }
+
+  // Ready to be sent from the pin. A prefilled text nobody touched is not the person's answer.
+  complete() {
+    return this.questions.every((q) => this.answered(q) && (q.prefill == null || this.written.has(q.id)));
+  }
+
+  // What an answer to a record of this kind carries (pin_answer).
+  fields(kind) {
+    if (kind === "questions") return { answers: this.answers() };
+    const [q] = this.questions;
+    const [picked] = this.picked.get(q.id);
+    if (kind === "select") return { value: picked };
+    if (kind === "confirm") return { confirmed: picked === "Yes" };
+    return { value: this.others.get(q.id).value() }; // input, editor: as written
   }
 
   // A key on the card: "up", "down", "space", "enter" or "escape", from the
@@ -62,7 +137,7 @@ export class QuestionsForm {
   setOther(qi, text) {
     const q = this.questions[qi];
     if (!q || !this.others.has(q.id)) return;
-    this.others.get(q.id).set_value(text);
+    this.share(q, text);
     this.otherChanged(q);
   }
 
@@ -138,7 +213,7 @@ export class QuestionsForm {
     const set = this.picked.get(q.id);
     if (!q.multiSelect) {
       set.clear();
-      if (this.otherText(q)) this.others.get(q.id).set_value("");
+      if (this.otherText(q)) this.share(q, "");
     }
     if (set.has(label)) set.delete(label); else set.add(label);
   }
@@ -195,7 +270,7 @@ export class QuestionsForm {
       const opt = opts.find((o) => o.recommended) ?? opts.find((o) => /\(recommended\)/i.test(String(o.label ?? ""))) ?? opts[0];
       if (!opt) return null;
       this.picked.set(q.id, new Set([opt.label]));
-      if (this.others.has(q.id)) this.others.get(q.id).set_value("");
+      this.share(q, "");
     }
     this.onChange?.();
     return this.answers();
@@ -226,7 +301,7 @@ export class QuestionsForm {
 
   // `id`: the dialog's, so a new card's questions start scrolled to the top. `scroll`: the list's
   // ScrollHandle (null when rendered inline inside the timeline or before Herdr 0.1.15).
-  view(t, answer, c, id, scroll, { inline = false, prefix = "" } = {}) {
+  view(t, answer, c, id, scroll, { inline = false } = {}) {
     const qs = this.questions;
     const ready = this.answers() != null;
     const accent = t.accent ?? t.foreground;
@@ -249,7 +324,7 @@ export class QuestionsForm {
             .flex().items_center().justify_center().child(on ? icon("check", 10).text_color(accentFg) : div())
           : div().flex_none().w(15).h(15).rounded_full().border_1().border_color(on ? accent : inputCol)
             .flex().items_center().justify_center().child(on ? div().w(7).h(7).rounded_full().bg(accent) : div());
-        return h_flex().id(`${prefix}dlg-q-${q.id}-${i}`).min_h(36).px(10).py(6).gap(10).items_center().rounded(10)
+        return h_flex().id(`dlg-q-${q.id}-${i}`).min_h(36).px(10).py(6).gap(10).items_center().rounded(10)
           .border_1().border_color(active ? accent : on ? alpha(accent, 0.5) : alpha(t.background, 0))
           .bg(on ? raised : active ? alpha(raised, 0.72) : alpha(t.background, 0))
           .when(on, (e) => e.shadow_sm())
@@ -266,11 +341,11 @@ export class QuestionsForm {
         .child(h_flex().px(6).gap(8).items_center()
           .when(Boolean(q.header), (e) => e.child(div().flex_none().h(19).px(7).rounded(6).flex().items_center().text_size(10.5).font_medium()
             .text_color(current ? accent : t.dim).bg(alpha(current ? accent : t.muted, 0.14)).child(q.header)))
-          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(prose(`${prefix}dlg-question-${q.id}`, q.question || " ", c?.openLink)))
+          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(prose(`dlg-question-${q.id}`, q.question || " ", c?.openLink)))
           .when(q.multiSelect, (e) => e.child(div().text_size(11).text_color(t.dim).child("choose any"))))
         .child(v_flex().w_full().p(4).gap(4).rounded(14).bg(t.background)
           .children(optionRows)
-          .when(this.others.has(q.id), (e) => e.child(div().id(`${prefix}dlg-other-${q.id}`).key_context("HerdrChatDialog")
+          .when(this.others.has(q.id), (e) => e.child(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
             .on_action("herdrchat_dialog_enter", (_e, cx) => {
               const out = this.key("enter", { inOther: qi });
               if (out) answer("answers", out, cx);
@@ -283,19 +358,244 @@ export class QuestionsForm {
     const canAcceptAll = qs.length > 0 && qs.every((q) => (q.options?.length ?? 0) > 0);
     const footer = v_flex().flex_none().gap(6)
       .child(h_flex().w_full().gap(6)
-        .when(canAcceptAll, (e) => e.child(h_flex().id(`${prefix}dlg-yes-all`).flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+        .when(canAcceptAll, (e) => e.child(h_flex().id(`dlg-yes-all`).flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
           .border_1().border_color(alpha(border, 0.9)).bg(raised).text_color(t.foreground).text_size(13.5).font_medium()
           .hover((s) => s.bg(hover)).on_click((_e, cx) => { const a = this.acceptAll(); if (a) answer("answers", a, cx); })
           .child("Yes to all")))
-        .child(h_flex().id(`${prefix}dlg-submit`).flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+        .child(h_flex().id(`dlg-submit`).flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
           .border_1().border_color(ready ? solid : alpha(border, 0.7))
           .bg(ready ? solid : raised).text_color(ready ? solidFg : t.dim).text_size(13.5).font_semibold()
           .hover((s) => s.opacity(ready ? 0.9 : 1)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })
           .child("Submit")))
       .child(div().px(6).pb(2).text_size(11).text_color(t.dim).child(this.hint()));
     const list = inline
-      ? v_flex().id(`${prefix}dlg-questions-${id}`).gap(SPACE.block).children(blocks)
-      : v_flex().id(`${prefix}dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks);
+      ? v_flex().id(`dlg-questions-${id}`).gap(SPACE.block).children(blocks)
+      : v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks);
     return [list, footer];
+  }
+}
+
+const WAITS_NO_MORE = (agent) => `${agent} no longer waits. Your answer goes into the chat as a message.`;
+const why = (e) => String(e?.message ?? e);
+
+const askedAt = (ms) => {
+  if (Date.now() - ms < 60_000) return "Just now";
+  const d = new Date(ms);
+  return `Asked ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+
+// The questions the pin keeps (state.pins.questions; board PinTryIt.dc.html): their forms, what the person
+// presses, and the pin's Questions pane. A question's words live as long as it stays in the pin.
+export class PinQuestions {
+  constructor(v) {
+    this.v = v;
+    this.forms = new Map(); // question id → QuestionsForm
+    this.reopened = new Map(); // opened with Change → the form as it was then
+    this.notes = new Map(); // question id → why the last press did nothing
+    this.late = new Set(); // ids the host said the agent no longer waits for
+    this.busy = new Set(); // ids with an answer on its way to the host
+  }
+
+  get list() {
+    return this.v.store.state.pins?.questions ?? null;
+  }
+
+  count() {
+    return questionCount(this.v.store.state.pins, this.reopened);
+  }
+
+  // When the state changes (never while drawing: a field can't be made there).
+  sync() {
+    if (!this.list) return;
+    const here = new Set(this.list.map((q) => q.id));
+    for (const [id, form] of this.forms) {
+      if (here.has(id)) continue;
+      form.release();
+      for (const m of [this.forms, this.reopened, this.notes, this.late]) m.delete(id);
+    }
+    for (const q of this.list) if (openQuestion(q) && !q.earlier) this.form(q);
+  }
+
+  form(q) {
+    let form = this.forms.get(q.id);
+    if (!form) {
+      form = new QuestionsForm(formParts(q), {
+        pin: true,
+        onChange: (cx) => { this.v.markTyping?.(); this.v.debug?.mark(); cx?.notify(); },
+        focusComposer: () => this.v.composer.focus(),
+      });
+      this.forms.set(q.id, form);
+    }
+    return form;
+  }
+
+  // The pin closed: a Change that changed nothing is forgotten.
+  closed() {
+    for (const [id, was] of this.reopened) if (this.forms.get(id)?.snapshot() === was) this.reopened.delete(id);
+  }
+
+  change(q, cx) {
+    const form = this.form(q);
+    form.seed(q.answer);
+    this.reopened.set(q.id, form.snapshot());
+    cx.notify();
+  }
+
+  // One entry of pin_answer. `late`: the pin drew that the agent no longer waits.
+  entry(q, late, again = false) {
+    return {
+      question: q.id,
+      ...(late ? { late: true } : {}),
+      ...(again ? { again: true } : { ...(this.reopened.has(q.id) ? { change: true } : {}), ...this.form(q).fields(q.kind) }),
+    };
+  }
+
+  send(entries, cx) {
+    const answers = entries.filter((e) => !this.busy.has(e.question));
+    if (!answers.length) return;
+    for (const e of answers) this.busy.add(e.question);
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.v.req("pin_answer", { answers }, cx);
+        for (const result of r?.results ?? []) this.result(result, cx);
+      } catch (e) {
+        for (const x of answers) this.notes.set(x.question, why(e));
+        this.v.flash(`Pinned: ${why(e)}`, cx);
+      } finally {
+        for (const x of answers) this.busy.delete(x.question);
+        cx.notify();
+      }
+    });
+  }
+
+  // protocol.md v3.18, the table "results": what becomes of the words.
+  result({ question: id, result, why: reason }, cx) {
+    this.notes.delete(id);
+    const done = result === "answered" || result === "sent";
+    if (result === "too_late") this.late.add(id);
+    if (done || result === "closed") {
+      this.reopened.delete(id);
+      // A private answer is in no field once it has gone.
+      if (result === "closed" || this.list?.find((q) => q.id === id)?.private) this.forms.get(id)?.reset();
+    }
+    if (!done && reason) {
+      this.notes.set(id, reason);
+      this.v.flash(reason, cx);
+    }
+  }
+
+  decline(id, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await this.v.req("pin_decline", { question: id }, cx);
+        this.notes.delete(id);
+      } catch (e) {
+        this.notes.set(id, why(e));
+        this.v.flash(`Pinned: ${why(e)}`, cx);
+      }
+      cx.notify();
+    });
+  }
+
+  // The pane: [the list, which pins.js lets scroll, the Send button under it]. `md(id, text)` draws markable text.
+  view(t, { agent, md }) {
+    const groups = questionGroups(this.v.store.state.pins, this.reopened);
+    const open = [...groups.waits, ...groups.later];
+    // Said before the press, and what the press sends goes by it.
+    const late = new Map(open.map((q) => [q.id, q.asked === "wait" && (q.state !== "waiting" || this.late.has(q.id))]));
+    // Not delivered with its answer kept: a button of its own.
+    const unsent = (q) => q.state === "answered" && q.delivery === "undelivered" && Boolean(q.answer) && !this.reopened.has(q.id);
+    const mine = open.filter((q) => !q.earlier && !unsent(q));
+    const ready = () => mine.filter((q) => this.forms.get(q.id)?.complete());
+    const parts = (list) => list.reduce((n, q) => n + partsOf(q), 0);
+    const now = parts(ready()), all = parts(mine);
+    const draw = { t, agent, md, late, unsent };
+    const label = (text, red) => h_flex().gap(7).items_center().text_size(11.5).font_semibold().text_color(red ? t.blocked : t.muted)
+      .children(red ? [div().w(7).h(7).rounded_full().bg(t.blocked)] : []).child(text);
+    const list = v_flex().gap(12)
+      .children(groups.waits.length ? [label("The agent waits for this", true), ...groups.waits.map((q) => this.card(q, draw))] : [])
+      .children(groups.later.length ? [label("When you have time"), ...groups.later.map((q) => this.card(q, draw))] : [])
+      .children(open.length ? [] : [div().px(8).py(18).text_center().text_size(12.5).text_color(t.muted).child("No open questions.")])
+      .children(groups.done.length ? [label("Answered"), ...groups.done.map((q) => this.answeredRow(q, draw))] : []);
+    const text = all > now && now ? `Send ${now} of ${all} answers` : now > 1 ? `Send ${now} answers` : "Send answer";
+    const go = h_flex().id("pins-send").h(36).flex_none().items_center().justify_center().rounded(12).border_1()
+      .border_color(now ? t.solid : t.border).bg(now ? t.solid : t.raised).text_color(now ? t.solid_foreground : t.muted)
+      .text_size(13).font_semibold().cursor_pointer().hover((s) => s.opacity(now ? 0.9 : 1))
+      .on_click((_e, cx) => this.send(ready().map((q) => this.entry(q, late.get(q.id))), cx))
+      .child(text);
+    return [list, all ? [go] : []];
+  }
+
+  small(t, id, text, onPress) {
+    return h_flex().id(id).h(26).px(6).flex_none().rounded(6).items_center().text_size(11.5).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => onPress(cx)).child(text);
+  }
+
+  // An agent's words as one kind of text: no pictures, no HTML.
+  words(md, id, text) {
+    return md(id, String(text ?? "").split("\n").map(lineMarkdown).join("\n"));
+  }
+
+  card(q, { t, agent, md, late, unsent }) {
+    const parts = formParts(q);
+    const line = (text, color = t.muted) => div().px(6).text_size(11.5).text_color(color).child(text);
+    const title = (p) => div().px(6).text_size(13).font_medium().child(this.words(md, `pins-qt-${q.id}-${p.id}`, p.question));
+    const card = v_flex().id(`pins-card-${q.id}`).flex_none().pt(10).px(6).pb(6).gap(6).rounded(14).bg(t.background)
+      .border_1().border_color(t.border);
+    const message = q.kind !== "questions" && q.message ? [div().px(6).text_size(12.5).text_color(t.muted).child(this.words(md, `pins-qm-${q.id}`, q.message))] : [];
+    const kept = unsent(q) ? answerTexts(q) : null;
+    const form = q.earlier ? null : this.forms.get(q.id);
+    card.children(parts.map((p, k) => v_flex().gap(6).when(k > 0, (e) => e.pt(12).border_t_1().border_color(t.border))
+      .child(title(p))
+      .children(k === 0 ? message : [])
+      .children(kept ? [div().px(6).text_size(12.5).child(kept[k])] : form ? [this.answerRows(t, q, p, form, late.get(q.id))] : [])));
+    if (q.earlier) card.child(line("Asked in another conversation. Open that one to answer."));
+    if (late.get(q.id) && !q.earlier) card.child(line(`${WAITS_NO_MORE(agent)}${q.private ? " Also a password would show there." : ""}`, t.blocked));
+    if (q.state === "answered" && q.delivery === "undelivered" && !q.earlier) {
+      card.child(h_flex().px(6).gap(8).items_center().child(div().flex_1().text_size(11.5).text_color(t.blocked).child("Not delivered."))
+        .children(kept ? [this.small(t, `pins-again-${q.id}`, "Send again", (cx) => this.send([this.entry(q, late.get(q.id), true)], cx))] : []));
+    }
+    if (this.notes.has(q.id)) card.child(line(this.notes.get(q.id), t.blocked));
+    return card.child(h_flex().px(6).gap(2).items_center()
+      .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).child(askedAt(q.at)))
+      .children(q.asked === "wait" && openQuestion(q) && !q.earlier ? [this.small(t, `pins-no-${q.id}`, "Don’t answer", (cx) => this.decline(q.id, cx))] : [])
+      .children(q.item ? [this.small(t, `pins-show-${q.id}`, "Show in chat", (cx) => this.v.revealMessage({ item: q.item }, cx))] : []));
+  }
+
+  // A part's options and its text field.
+  answerRows(t, q, p, form, late) {
+    const set = form.picked.get(p.id);
+    const options = (p.options ?? []).map((o, i) => {
+      const on = set.has(o.label);
+      const mark = div().flex_none().w(15).h(15).border_1().border_color(on ? t.accent : t.dim).flex().items_center().justify_center();
+      return h_flex().id(`pins-q-${q.id}-${p.id}-${i}`).min_h(36).px(10).py(6).gap(10).items_center().rounded(10).border_1()
+        .border_color(alpha(t.accent, on ? 0.5 : 0)).bg(on ? t.raised : alpha(t.raised, 0)).cursor_pointer()
+        .hover((s) => s.bg(on ? t.raised : alpha(t.raised, 0.6)))
+        .on_click((_e, cx) => { form.choose(p, i); cx.notify(); })
+        .child(p.multiSelect
+          ? mark.rounded(4).when(on, (e) => e.bg(t.accent).child(icon("check", 10).text_color(t.background)))
+          : mark.rounded_full().when(on, (e) => e.child(div().w(7).h(7).rounded_full().bg(t.accent))))
+        .child(v_flex().flex_1().min_w(0).child(div().text_size(12.5).child(o.label))
+          .when(Boolean(o.description || o.recommended), (e) => e.child(div().text_size(11.5).text_color(t.muted).child(o.description || "Recommended"))));
+    });
+    const field = form.pinned.get(p.id);
+    return v_flex().gap(6).children(options).children(field ? [div().id(`pins-other-${q.id}-${p.id}`)
+      .key_context(p.multiline ? "HerdrChatEditor" : "HerdrChatDialog")
+      // Enter sends this one question, when each of its parts has an answer.
+      .on_action("herdrchat_dialog_enter", (_e, cx) => { if (form.complete()) this.send([this.entry(q, late)], cx); })
+      .child((p.multiline ? Textarea.new(field).py(8) : Input.new(field).h(32)).px(10).rounded(10).border_1().border_color(t.border).bg(t.raised).text_size(12.5))] : []);
+  }
+
+  answeredRow(q, { t, agent, md }) {
+    const texts = answerTexts(q);
+    const said = (k) => q.state === "withdrawn" ? "Not needed any more" : q.state === "declined" ? "You didn’t answer"
+      : texts?.[k] ?? (q.private ? "Answered. The answer isn’t kept." : "Answered with your edited message.");
+    const canChange = !q.earlier && (q.state === "declined" || q.delivery === "delivered");
+    return v_flex().id(`pins-done-${q.id}`).flex_none().px(11).py(8).gap(8).rounded(12).bg(t.background).border_1().border_color(t.border).text_size(12.5)
+      .children(formParts(q).map((p, k) => v_flex()
+        .child(div().text_color(t.muted).child(this.words(md, `pins-dt-${q.id}-${p.id}`, p.question)))
+        .child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).child(said(k)))
+          .children(k === 0 && canChange ? [this.small(t, `pins-change-${q.id}`, "Change", (cx) => this.change(q, cx))] : []))))
+      .children(q.delivery === "sending" ? [div().text_size(11.5).text_color(t.muted).child("On its way.")] : []);
   }
 }
