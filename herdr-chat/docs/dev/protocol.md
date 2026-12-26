@@ -1028,6 +1028,6 @@ them back to the composer like any other queued message (`abort`'s `restored`).
   chat.") and keeps nothing, the tail has no lines about questions, and `pins` gives the agent `questions: []`. What an agent
   waits for is asked and kept as ever, and the mod gets all of it. Once the screen can: the tail has the open ones with
   the next message; Claude Code and Codex get the note when they start or open a conversation next, the others with the
-  next message of a conversation whose first one went without it.
+  next message of a conversation that began in this host without it (one that is resumed gets none).
 - Claude Code records its system prompt with the conversation and replays that on a resume, so one begun before v3.18 gets
   no note until it is compacted.
