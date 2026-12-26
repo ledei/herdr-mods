@@ -931,6 +931,13 @@ export function gateOf(plan) {
   return { stage, council, awaiting: stage === "council" && council === "awaiting_approval" };
 }
 
+/** Which document on the Plan tab waits for the person's yes: "plan", "design", "report", or null. */
+export function waitsFor(selected) {
+  if (!selected || selected.readOnly || questEnded(selected.members)) return null;
+  const { stage, awaiting } = gateOf(selected.plan);
+  return awaiting ? "plan" : selected.planNow?.designReady ? "design" : stage === "keep" ? "report" : null;
+}
+
 /**
  * What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps.
  * `planDone`: every step finished by a done post, VERIFIED, a merged proof or an explicit status (no via:"review").
@@ -1204,6 +1211,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     ended: questEnded(selected.members),
     stage: gateOf(selected.plan).stage,
     awaitingApproval: !selected.readOnly && gateOf(selected.plan).awaiting,
+    waits: waitsFor(selected),
     readOnly: Boolean(selected.readOnly),
     canPost: !selected.readOnly || Boolean(selected.canPost),
     source: selected.source || "herdr-swarm",

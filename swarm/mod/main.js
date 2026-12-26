@@ -14,7 +14,7 @@ import {
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, REST_MS, restOn, rests, stepOwners, stepTitles, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
-import { drawSteps } from "./step-list.js";
+import { drawSteps, quietButton } from "./step-list.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
 import { houses, sideView, screens, pauseControl } from "./side-view.js";
 import { tabRow, mapScreens, pauseLine, lineButton } from "./side-panel.js";
@@ -38,6 +38,8 @@ const POLL_GONE_MS = 20000; // hc is given 8 s: a poll older than this is not co
 const WATCH_COALESCE_MS = 300;
 const WATCH_RETRY_MS = 5000;
 const WATCH_EMPTY_MS = 1000;
+const HEAD_WIDE = 440; // from here on the head has room for the makers' signs and the words "Add agent"
+const NONE = "#00000000";
 const PLAN_READ_MAX = 4000; // ms before a plan file that does not come counts as one that cannot be read
 // worktrees/ (big), logs/ and hall.json change all the time and say nothing the panel shows.
 const watchNoise = (p, dir) => {
@@ -1257,7 +1259,7 @@ export default class SwarmStudio extends View {
     const card = t.surface ?? bg;
     const solid = t.solid ?? fg;
     const solidFg = t.solid_foreground ?? bg;
-    return { bg, surface, raised, border, fg, muted, dim, accent, card, solid, solidFg };
+    return { bg, surface, raised, border, fg, muted, dim, accent, card, solid, solidFg, edge: t.input ?? border, blocked: t.blocked ?? "#f0705f" };
   }
 
   pill(id, label, active, p, onClick, { color = null, small = false } = {}) {
@@ -1286,32 +1288,48 @@ export default class SwarmStudio extends View {
       cx.notify();
     };
 
-    const dots = st.stats.providers.map((pr, i) =>
-      div().id(`hdr-prov-${pr.id}-${i}`).w(16).h(16).rounded_full().flex().items_center().justify_center()
-        .bg(hexAlpha(pr.color, 0.2)).border_1().border_color(hexAlpha(pr.color, 0.7))
-        .text_size(9).font_semibold().text_color(pr.color).child(pr.short));
-
-    return h_flex().id("swarm-header").w_full().h(38).px(10).gap(6).items_center()
-      .bg(p.bg).border_b(1).border_color(p.border)
+    const wide = this.widthPt >= HEAD_WIDE, makers = st.stats.providers;
+    const icon = (name) => svg(`mods/swarm/assets/icons/${name}.svg`).size(14).flex_none();
+    const refresh = quietButton({ div }, "hdr-refresh", base.Button.new("hdr-refresh").tab_index(0).accessibility_label("Refresh").tooltip("Refresh")
+      .flex().w(28).h(28).items_center().justify_center().rounded(6).border_1().border_color(NONE).focus((s) => s.border_color(p.accent))
+      .text_color(p.muted).hover((s) => s.bg(p.raised).text_color(p.fg))
+      .child(icon("refresh").when(Boolean(this.busyAction), (el) => el.spin(900))), (cx) => this.refresh(cx)).flex_none();
+    const top = h_flex().id("head-top").w_full().h(36).pl(10).pr(8).gap(6).items_center()
       .child(this.renderSwarmSwitcher(st, p, canCycle, pickSwarm))
-      .when(dots.length > 0, (el) => el.child(h_flex().gap(3).items_center().children(dots)))
-      .when(st.readOnly && !st.canPost, (el) => el.child(div().px(6).py(2).rounded(5).bg(hexAlpha("#4d9cf6", 0.14)).border_1().border_color(hexAlpha("#4d9cf6", 0.4))
-        .text_size(10).text_color("#4d9cf6").child("Read-only")))
-      .when(!st.empty, (el) => el.child(h_flex().gap(2).p(2).rounded(7).bg(p.surface).border_1().border_color(p.border)
-        .child(this.pill("view-studio", "Studio", this.viewMode === "studio", p, (cx) => { this.viewMode = "studio"; cx.notify(); }, { small: true }))
-        .child(this.pill("view-plan", "Plan", this.viewMode === "plan", p, (cx) => { this.viewMode = "plan"; this.planNote = false; cx.notify(); }, { small: true }))
-        .child(this.pill("view-tabs", tabCount(st.swarmId, st.allNodes) ? `Tabs ${tabCount(st.swarmId, st.allNodes)}` : "Tabs", this.viewMode === "tabs", p, (cx) => { this.viewMode = "tabs"; cx.notify(); }, { small: true }))))
-      .when(!st.empty && !st.readOnly, (el) => el.child(this.pill("hdr-spawn", "+ Bay", this.spawnOpen, p, (cx) => { this.spawnOpen = !this.spawnOpen; this.newSwarmOpen = false; cx.notify(); }, { small: true })))
-      .child(this.pill("hdr-refresh", this.busyAction ? "…" : "↻", false, p, (cx) => this.refresh(cx), { small: true }));
+      .when(st.readOnly && !st.canPost, (el) => el.child(h_flex().flex_none().h(20).px(7).items_center().rounded(5).bg(hexAlpha(p.accent, 0.14))
+        .text_size(11).font_medium().text_color(p.accent).child("Read-only")))
+      .when(wide && makers.length > 0, (el) => el.child(h_flex().id("hdr-makers").flex_none().gap(3).role("image").accessibility_label(`${makers.map((m) => m.label).join(" and ")} agents`)
+        .children(makers.map((m) => div().w(16).h(16).rounded_full().flex().items_center().justify_center()
+          .bg(hexAlpha(m.color, 0.2)).border_1().border_color(hexAlpha(m.color, 0.7)).text_size(9).font_semibold().text_color(m.color).child(m.short)))))
+      .child(refresh);
+
+    // The three views and Add agent in one pill; the thin line keeps the action apart from the views.
+    const inUse = tabCount(st.swarmId, st.allNodes), sign = (color) => div().w(6).h(6).flex_none().rounded_full().bg(color);
+    const part = (id, says, look, press) => quietButton({ div }, id, look(base.Button.new(id).tab_index(0).accessibility_label(says)
+      .flex().h(26).gap(6).items_center().rounded(99).border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(12).font_medium()), press).flex_none();
+    const view = (mode, label, says, more, press) => part(`view-${mode}`, says, (b) => b.selected(this.viewMode === mode).px(11)
+      .bg(this.viewMode === mode ? hexAlpha(p.fg, 0.16) : NONE).text_color(this.viewMode === mode ? p.fg : p.muted)
+      .when(this.viewMode !== mode, (e) => e.hover((s) => s.text_color(p.fg))).child(label).children(more), (cx) => { this.viewMode = mode; press?.(); cx.notify(); });
+    const views = h_flex().id("head-views").w_full().h(42).px(10).pb(10).items_center().border_b(1).border_color(p.border)
+      .child(h_flex().id("head-pill").h(32).p(2).items_center().rounded(99).border_1().border_color(p.edge).bg(hexAlpha(p.fg, 0.03))
+        .child(h_flex().gap(2)
+          .child(view("studio", "Studio", "Studio", []))
+          .child(view("plan", "Plan", st.waits ? "Plan, waits for you" : "Plan", st.waits ? [sign(p.blocked).id("plan-dot")] : [], () => { this.planNote = false; }))
+          .child(view("tabs", "Tabs", inUse ? `Tabs, agents use ${inUse}` : "Tabs", inUse ? [h_flex().id("tabs-in-use").gap(4).items_center().text_size(11).text_color(p.accent).child(sign(p.accent)).child(String(inUse))] : [])))
+        .when(!st.readOnly, (el) => el.child(div().id("hdr-cut").w(1).h(16).mx(3).flex_none().bg(hexAlpha(p.fg, 0.24)))
+          .child(part("hdr-spawn", "Add an agent", (b) => (wide ? b.pl(8).pr(10) : b.w(32).justify_center().tooltip("Add an agent")).text_color(this.spawnOpen ? p.fg : p.muted)
+            .bg(this.spawnOpen ? hexAlpha(p.fg, 0.16) : NONE).hover((s) => s.bg(p.raised).text_color(p.fg)).child(icon("user-plus")).children(wide ? ["Add agent"] : []),
+          (cx) => { this.spawnOpen = !this.spawnOpen; this.newSwarmOpen = false; cx.notify(); }))));
+    return v_flex().id("swarm-header").w_full().flex_none().bg(p.bg).child(top).children(st.empty ? [] : [views]);
   }
 
   renderSwarmSwitcher(st, p, canCycle, pickSwarm) {
-    const label = h_flex().id("swarm-switcher").min_w(0).h(28).px(6).gap(6).items_center().rounded(8)
+    const label = h_flex().id("swarm-switcher").min_w(0).h(28).px(6).ml(-6).gap(6).items_center().rounded(8)
       .when(canCycle, (el) => el.cursor_pointer().hover((s) => s.bg(p.raised)))
-      .child(svg("mods/swarm/swarm.svg").size(13).flex_none().text_color(p.accent))
+      .child(svg("mods/swarm/swarm.svg").size(14).flex_none().text_color(p.accent))
       .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(p.fg).child(st.title))
-      .when(canCycle, (el) => el.child(div().flex_none().text_size(10).text_color(p.dim).child(`(${st.swarms.length})`))
-        .child(div().flex_none().text_size(9).text_color(p.dim).child("\u25be")));
+      .when(canCycle, (el) => el.child(div().flex_none().text_size(11.5).text_color(p.muted).child(`(${st.swarms.length})`))
+        .child(svg("mods/swarm/chevron-down.svg").size(12).flex_none().text_color(p.muted)));
     if (!canCycle) return div().flex_1().min_w(0).child(label);
     const row = (s) => {
       const active = s.swarmId === st.swarmId;

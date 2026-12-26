@@ -288,3 +288,56 @@ test("a coordinator at work is at no step: the head doesn't name one for it", ()
   assert.equal(headOf(crew, [["The colours", "lead", "build"], ["The switch", "build"]]), "Next: The colours");
   assert.equal(headOf({ lead: works("coordinator") }, [["The colours", "lead"]]), "Next: The colours", "also when it is the only one in the step");
 });
+
+// --- the head: two rows, and one pill for the views and Add agent ---
+
+const labelOf = (tree, id) => byId(tree, id)?.ops.accessibility_label?.[0] ?? null;
+const inHead = (tree) => { const ids = [], svgs = []; walk({ __node: byId(tree, "swarm-header") }, (n) => { if (n.id) ids.push(n.id); if (n.kind === "svg") svgs.push(n.arg); }); return { ids, svgs }; };
+
+test("the head has the quest above and one pill below: Studio, Plan, Tabs, a thin line, and Add agent", async () => {
+  const view = await open(quest(), { view: "studio" });
+  view.widthPt = 560;
+  let tree = view.render(cx);
+  assert.deepEqual(inHead(tree).ids.filter((id) => ["view-studio", "view-plan", "view-tabs", "hdr-cut", "hdr-spawn"].includes(id)), ["view-studio", "view-plan", "view-tabs", "hdr-cut", "hdr-spawn"]);
+  assert.equal(textOf(byId(tree, "head-pill")), "Studio Plan Tabs Add agent");
+  assert.deepEqual([byId(tree, "head-top").ops.h[0], byId(tree, "head-views").ops.h[0], byId(tree, "head-pill").ops.h[0]], [36, 42, 32]);
+  assert.ok(inHead(tree).svgs.includes("mods/swarm/assets/icons/refresh.svg"), "an icon refreshes, no sign made of letters");
+  for (const f of inHead(tree).svgs) assert.ok(fs.existsSync(new URL(`../mod/${f.replace("mods/swarm/", "")}`, import.meta.url)), `${f} is there`);
+  assert.equal(byId(tree, "view-studio").ops.selected[0], true);
+  await press(view, "view-plan");
+  tree = view.render(cx);
+  assert.deepEqual([view.viewMode, byId(tree, "view-studio").ops.selected[0], byId(tree, "view-plan").ops.selected[0]], ["plan", false, true]);
+  await press(view, "hdr-spawn");
+  assert.equal(view.spawnOpen, true);
+});
+
+test("the head when it is narrow: Add agent is an icon that says its name, and the makers' signs give way to the quest's name", async () => {
+  const view = await open(quest(), { view: "studio" });
+  for (const [width, words, makers] of [[440, "Studio Plan Tabs Add agent", true], [439, "Studio Plan Tabs", false], [280, "Studio Plan Tabs", false]]) {
+    view.widthPt = width;
+    const tree = view.render(cx);
+    assert.equal(textOf(byId(tree, "head-pill")), words, `${width}`);
+    assert.equal(Boolean(byId(tree, "hdr-makers")), makers, `${width}`);
+    assert.equal(labelOf(tree, "hdr-spawn"), "Add an agent");
+    if (makers) assert.equal(labelOf(tree, "hdr-makers"), "Claude agents");
+  }
+});
+
+test("a red dot on Plan when something there waits for you, and a number on Tabs when agents use some of them", async () => {
+  const view = await open(quest(), { view: "studio" });
+  assert.deepEqual([Boolean(byId(view.render(cx), "plan-dot")), labelOf(view.render(cx), "view-plan")], [false, "Plan"]);
+  assert.deepEqual([Boolean(byId(view.render(cx), "tabs-in-use")), labelOf(view.render(cx), "view-tabs")], [false, "Tabs"]);
+  await poll(view, waiting(), "# Plan");
+  assert.deepEqual([Boolean(byId(view.render(cx), "plan-dot")), labelOf(view.render(cx), "view-plan")], [true, "Plan, waits for you"]);
+  globalThis.__shared["browser.tabs"] = { agents: [{ tabId: "a1", terminal: "t2" }, { tabId: "a2", terminal: "t2" }, { tabId: "a3", terminal: "somebody else's" }] };
+  assert.deepEqual([textOf(byId(view.render(cx), "tabs-in-use")), labelOf(view.render(cx), "view-tabs")], ["2", "Tabs, agents use 2"]);
+});
+
+test("a quest that can only be read says so, and offers no Add agent", async () => {
+  const snapshot = quest({ readOnly: true, canPost: false }), view = await open(snapshot, { view: "studio" });
+  view.widthPt = 560;
+  const tree = view.render(cx);
+  assert.equal(textOf(byId(tree, "head-pill")), "Studio Plan Tabs");
+  assert.deepEqual([byId(tree, "hdr-spawn"), byId(tree, "hdr-cut")], [null, null]);
+  assert.match(textOf(byId(tree, "head-top")), /Read-only/);
+});
