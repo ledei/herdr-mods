@@ -9,7 +9,7 @@ import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { drawingOf, writeDrawing } from '../lib/diagram.mjs';
+import { drawingOf, writeDrawing, drawingLock } from '../lib/diagram.mjs';
 import { addDesign, canvasRoot, designsSha, freezeDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, hasAnswered, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly, unseenBy } from '../lib/gate.mjs';
 import {
@@ -3864,7 +3864,7 @@ export function createServer({
 
   /** Why an agent has nothing left to do that another model could do, or null. A new brief, or a step that was sent back, gives it work again. */
   function finishedWhy(name, m, posts, lists, plan) {
-    if (beforeApproval(plan)) return null; // whoever has read still answers the plan
+    if (m.status !== 'killed' && beforeApproval(plan)) return null; // whoever has read still answers the plan; one that was ended answers nothing
     const lane = lists && m.lane ? lists.tasks.find((t) => String(t.id) === String(m.step))?.lanes[m.lane] : null;
     if (lane) return lane.state === 'done' && lane.agent === name ? `it has finished its part of step ${m.step}` : null;
     const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
@@ -4155,7 +4155,8 @@ export function createServer({
     // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
     const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
     const same = (before.provider ?? m.provider) === to.provider;
-    if (before.provider) delete w.silent; else w.silent ??= now();
+    // A look takes seconds. One that took over a minute was slept through, and the silence before it is not this chat's.
+    if (before.provider) delete w.silent; else if (!w.silent || now() - w.claim.at > UNASKED_MS) w.silent = now();
     // Another maker is another program, and what the old one started ends with it. A chat that gives no answer may have a job too: it gets a while to say so.
     if (!same && (before.jobs.length || now() - w.silent < HOLD_MS)) {
       if (before.jobs.length && !w.jobTold) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: jobText(name, w, before.jobs), channel: 'system', kind: 'system' });
@@ -6233,31 +6234,48 @@ export function createServer({
 
   const drawingDir = (id) => path.join(swarmDir(appHome, id), 'drawing');
 
-  /** Makes the drawing from the plan and the agents as they are now. Returns { canvas }, the folder Atelier opens. */
+  /**
+   * Makes the drawing from the plan and the agents as they are now. Returns { canvas }, the folder Atelier opens. hc is
+   * asked first; then the quest is read and the files are written with nothing in between, under a lock of the drawing's own,
+   * so that the drawing written last is the one read last.
+   */
   async function diagram(id) {
-    const plan = readPlan(appHome, id);
-    if (!plan) throw new Error(`No quest ${id}.`);
-    const { members = {}, coordinator } = readMembers(appHome, id) ?? {};
+    if (!readPlan(appHome, id)) throw new Error(`No quest ${id}.`);
     const terminals = await listHcTerminals();
+    // A chat that came back in another terminal is found as everywhere else. Before the drawing's lock: this can save.
+    for (const [name, m] of Object.entries(readMembers(appHome, id)?.members ?? {})) {
+      if (m && m.status !== 'killed' && terminals.length) resolveRecordTerminal(id, readMembers(appHome, id), name, terminals);
+    }
+    return withSwarmLock(appHome, drawingLock(id), () => drawNow(id, terminals), { waitMs: 2_000 });
+  }
+
+  function drawNow(id, terminals) {
+    const plan = readPlan(appHome, id);
+    const { members = {}, coordinator } = readMembers(appHome, id) ?? {};
     const live = liveMapFrom(terminals);
     const posts = readPosts(appHome, id);
     let lists = null, draft = plan, steps = [];
     try { lists = readLists(appHome, id, plan); } catch {}
     try { draft = draftOf(id, plan).plan; steps = planFileSteps(plan); } catch {} // planNowOf says what cannot be read
-    const planNow = planNowOf(id, plan, members);
+    /** It posted that it cannot go on, and nobody has written to it since. */
+    const asks = (name, m) => {
+      const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
+      return last?.kind === 'blocked' && !posts.some((p) => p.seq > last.seq && p.from !== 'watchdog' && p.to.includes(name));
+    };
     const stateOf = (name, m) => {
+      if (m.status === 'killed') return finishedWhy(name, m, posts, lists, plan) ? 'done' : 'stopped';
       const t = live[m.terminal];
       if (isLiveTerm(t) && t.status === 'blocked') return 'blocked';
       if (isLiveTerm(t) && ['working', 'starting'].includes(t.status)) return 'working';
       if (finishedWhy(name, m, posts, lists, plan)) return 'done';
-      return terminals.length && !isLiveTerm(t) ? 'stopped' : 'resting'; // hc that says nothing stops nobody
+      if (terminals.length && !isLiveTerm(t)) return 'stopped'; // hc that says nothing stops nobody
+      return asks(name, m) ? 'blocked' : 'resting';
     };
     return {
       canvas: writeDrawing(drawingDir(id), drawingOf({
-        planNow, steps, lists, coordinator,
+        planNow: planNowOf(id, plan, members), steps, lists, coordinator,
         reasons: Object.fromEntries(Object.entries(draft.agents ?? {}).map(([name, line]) => [name, line.reason])),
-        members: Object.entries(members).filter(([, m]) => m && m.status !== 'killed').map(([name, m]) => ({ name, role: m.role, provider: m.provider, model: m.model, effort: m.effort, state: stateOf(name, m) })),
-        over: Object.entries(planNow.lines ?? {}).filter(([line, { role }]) => lineOver(plan, lists, line, role)).map(([line]) => line),
+        members: Object.entries(members).filter(([, m]) => m).map(([name, m]) => ({ name, role: m.role, provider: m.provider, model: m.model, effort: m.effort, state: stateOf(name, m), ...(m.status === 'killed' ? { ended: true, step: m.step, brief: m.briefSeq ?? 0 } : {}) })),
       })),
     };
   }

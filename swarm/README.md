@@ -78,7 +78,7 @@ designReady: null | { title, board, canvas, picture, question }
 ```
 
 ## The drawing of who does what
-`herdr-swarm diagram <swarm_id>` makes an Atelier canvas in `<quest folder>/drawing/` and prints where as JSON (`data.canvas`). Its one board plays when the canvas opens: a box for each line of the plan (side quests, steps, who builds, leads, checks and looks at all of it), the model and effort that count now, a switch that waits, and on a press how the agent stands and why it was chosen. It is something to read: nothing in it changes the quest.
+`herdr-swarm diagram <swarm_id>` makes an Atelier canvas in `<quest folder>/drawing/` and prints where as JSON (`data.canvas`). Its one board plays when the canvas opens: a box for each line of the plan (side quests, steps, who builds, leads, checks and looks at all of it), what its agents run now (both, when two of one line run different things; what they ran last when all were ended; the plan's line when nobody of the line ever started), a switch that waits, and on a press how the agent stands and why it was chosen. It is something to read: nothing in it changes the quest.
 
 Once it exists it is made again after every tool call that can change the quest, after the person's approval, pause and posts, and when the tool carries out a waiting switch or wake. There is no timer. So what an agent did by itself can be old until the next of these or the next `diagram` call: a turn that ended ("Working now"), a question it asks, a chat that stopped. The board's runtime loads React from the web. The explore controller in it is from diagram-design (MIT, `lib/diagram/LICENSE`).
 

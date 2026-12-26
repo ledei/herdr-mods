@@ -3,6 +3,7 @@
 // that data alone (diagram/layout.mjs, draw.js and the explore controller), so no name of the quest is ever read as markup.
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { isChecker, plannedName } from './agents.mjs';
 import { layout, MAKERS } from './diagram/layout.mjs';
 
@@ -21,6 +22,33 @@ const picked = (maker, model, effort) => {
   const id = m ? m[1] : model || 'default', level = m ? m[2] : effort || 'default';
   return { model: id, modelName: titled(id), effort: ['default', 'none'].includes(level) ? '' : level };
 };
+/** Those there of one line by what they run, each with its names; nobody there: the line's own. */
+function runsOf(line, there, name) {
+  const runs = new Map();
+  for (const m of there) {
+    // A member without a maker of its own goes by the line.
+    const [maker, model, effort] = m.provider ? [m.provider, m.model, m.effort] : [line.provider, line.model, line.effort];
+    const run = { maker, ...picked(maker, model, effort) };
+    const key = [maker, run.model, run.effort].join(' ');
+    if (!runs.has(key)) runs.set(key, { ...run, members: [] });
+    runs.get(key).members.push(m.name);
+  }
+  return runs.size ? [...runs.values()] : [{ maker: line.provider, ...picked(line.provider, line.model, line.effort), members: [name] }];
+}
+/**
+ * Who of a line's ended agents say what it ran: of those who had finished, the newest one for each step; when none had,
+ * the newest one.
+ */
+function lastOf(gone) {
+  const inOrder = [...gone].sort((a, b) => a.brief - b.brief);
+  const done = inOrder.filter((m) => m.state === 'done');
+  return done.length ? [...new Map(done.map((m) => [m.step, m])).values()] : inOrder.slice(-1);
+}
+/**
+ * How a line stands when all who were on it have been ended: done, unless one of them had not finished. One whose step a
+ * later one finished had its place taken.
+ */
+const endedAs = (gone) => (gone.some((u) => u.state !== 'done' && !gone.some((f) => f.state === 'done' && f.step === u.step && f.brief > u.brief)) ? 'stopped' : 'done');
 /** "Sonnet · low"; with its maker when that changes too. */
 const switchedTo = (from, to) => {
   const { modelName, effort } = picked(to.provider, to.model, to.effort);
@@ -29,16 +57,17 @@ const switchedTo = (from, to) => {
 
 /**
  * What is drawn. `facts`: { planNow (what the panel gets), reasons: { name: the plan's reason }, steps: the plan
- * file's steps, members: [{ name, role, provider, model, effort, state }] that are not stopped, lists: the side quests or
- * null, over: lines whose steps are finished, coordinator: { provider } }. One box for each line of the plan; other members
- * of a line are named in it.
+ * file's steps, members: [{ name, role, provider, model, effort, state, ended?, step?, brief? }], lists: the side quests or
+ * null, coordinator: { provider } }. One box for each line of the plan; other members of a line are named in it. A box
+ * says what those who are there run now; when all were ended, what they ran last; the plan's line only when nobody of it
+ * ever started.
  */
-export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lists = null, over = [], coordinator = {} }) {
+export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lists = null, coordinator = {} }) {
   const now = planNow?.error ? { steps: [], lines: {}, waiting: [], error: planNow.error } : planNow;
   const lines = { ...now.lines };
   const lineOf = (name) => (Object.hasOwn(lines, name) ? name : plannedName({ agents: lines }, name) ?? name);
   // One who was added later has no line in the plan: it has its box all the same.
-  for (const m of members) if (!Object.hasOwn(lines, lineOf(m.name))) lines[m.name] = { role: m.role, provider: m.provider, model: m.model ?? 'default', effort: m.effort ?? 'default', by: 'coordinator' };
+  for (const m of members) if (!m.ended && !Object.hasOwn(lines, lineOf(m.name))) lines[m.name] = { role: m.role, provider: m.provider, model: m.model ?? 'default', effort: m.effort ?? 'default', by: 'coordinator' };
   delete lines.coordinator;
   const stepName = Object.fromEntries(steps.map((s) => [s.id, s.title]));
   const planned = steps.length ? now.steps : [];
@@ -51,18 +80,30 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
   const leads = new Set((lists?.quests ?? []).map((q) => q.coordinator).filter(Boolean).map(lineOf));
 
   const agents = Object.entries(lines).map(([name, line]) => {
-    const theirs = members.filter((m) => lineOf(m.name) === name);
+    const all = members.filter((m) => lineOf(m.name) === name);
+    const theirs = all.filter((m) => !m.ended);
     const builds = drawnSteps.filter((s) => s.builders.includes(name)).map((s) => s.id);
     const check = drawnSteps.filter((s) => s.testers.includes(name)).map((s) => s.id);
     const role = line.role ?? theirs[0]?.role ?? '';
     const col = builds.length ? 'build' : LAST.test(role) ? 'last' : check.length || isChecker(role) ? 'check' : leads.has(name) ? 'lead' : /^research/i.test(role) ? 'research' : 'also';
-    const state = theirs.length ? STATES.find((s) => theirs.some((m) => m.state === s)) : over.includes(name) ? 'done' : 'waiting';
-    const waits = now.waiting.find((w) => w.line === name);
+    const state = theirs.length ? STATES.find((s) => theirs.some((m) => m.state === s)) : all.length ? endedAs(all) : 'waiting';
+    const named = theirs.length ? theirs : lastOf(all); // who the box speaks of
+    const runs = runsOf(line, named, name);
+    const waits = new Map(); // what one waits to switch to and why -> who
+    for (const w of now.waiting) {
+      const run = runs.find((r) => theirs.some((m) => m.name === w.name) && r.members.includes(w.name));
+      if (!run) continue;
+      const words = switchedTo(run.maker, w.to), key = `${words} ${w.reason}`;
+      if (!waits.has(key)) waits.set(key, { words, reason: w.reason, members: [] });
+      waits.get(key).members.push(w.name);
+    }
+    const { maker, model, modelName, effort } = runs[0];
     return {
-      key: name, kind: 'agent', role, col, members: theirs.length ? theirs.map((m) => m.name) : [name],
-      steps: builds, check, maker: line.provider, ...picked(line.provider, line.model, line.effort), by: line.by ?? 'plan',
+      key: name, kind: 'agent', role, col, members: named.length ? named.map((m) => m.name) : [name],
+      steps: builds, check, maker, model, modelName, effort, runs, by: line.by ?? 'plan',
       ...(line.post ? { post: line.post } : {}), ...(line.why ? { why: line.why } : {}), reason: reasons[name] ?? '', state,
-      ...(waits ? { waiting: { words: switchedTo(line.provider, waits.to), reason: waits.reason } } : {}),
+      ...(all.length && !theirs.length ? { ended: true } : {}), // all of them were ended: the top counts nobody
+      ...(waits.size ? { waiting: [...waits.values()] } : {}),
     };
   });
   const zones = (lists?.quests ?? []).map((q) => ({
@@ -81,6 +122,9 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
 }
 
 // ---- The files ----
+
+/** The drawing's own lock, held under another id than the quest's: no post, approval or pause waits for it. */
+export const drawingLock = (id) => `drawing-${createHash('sha256').update(id).digest('hex').slice(0, 32)}`;
 
 const part = (name) => fs.readFileSync(new URL(`./diagram/${name}`, import.meta.url), 'utf8');
 /** A value inside the board's script: with no "<" it can end no tag, whatever it says. */
@@ -132,7 +176,8 @@ ${script}</script>
 export function heightOf(data) {
   const { height } = layout(data, (text, size) => [...text].length * size * 0.66);
   // The list stands in two columns of about 85 letters a line; around the two are header, controls and the line under them.
-  const rows = data.nodes.reduce((sum, n) => sum + 20 + 21 * (3 + Math.ceil((String(n.reason ?? '').length + String(n.why ?? '').length) / 70)), 0);
+  // Each further maker or model on a line, and each switch that waits, says about a line more.
+  const rows = data.nodes.reduce((sum, n) => sum + 20 + 21 * (3 + Math.ceil((String(n.reason ?? '').length + String(n.why ?? '').length) / 70) + Math.max(0, (n.runs?.length ?? 1) - 1) + (n.waiting?.length ?? 0)), 0);
   return Math.ceil(height + rows / 2 + 500);
 }
 
@@ -153,8 +198,13 @@ export function writeDrawing(dir, data) {
   try { had = fs.readFileSync(board, 'utf8'); } catch {}
   if (had !== text) atomic(board, text);
   const file = path.join(dir, 'canvas.json'), h = Math.max(900, heightOf(data));
-  let canvas = null;
-  try { canvas = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+  let canvas = null, unread = null;
+  try {
+    canvas = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!canvas || typeof canvas !== 'object' || Array.isArray(canvas)) unread = 'it holds no canvas';
+  } catch (e) { if (e.code !== 'ENOENT') unread = e.message; }
+  // It may hold boards the person added: it is put aside, and where that fails it stays as it is.
+  if (unread) { fs.renameSync(file, `${file}.broken-${Date.now()}`); canvas = null; }
   if (!canvas?.boards?.[BOARD]) {
     atomic(file, `${JSON.stringify({ v: 3, title: 'Who does what', launch: { play: BOARD }, ...canvas, boards: { ...canvas?.boards, [BOARD]: { x: 0, y: 0, w: WIDE, h, title: 'Who does what in this quest', is_interactive: true } } }, null, 2)}\n`);
   } else if (canvas.boards[BOARD].h < h) {

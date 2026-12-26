@@ -29,10 +29,11 @@ function about(node) {
   const planned = node.by === 'plan' ? sentence(node.reason) : '';
   // A tester's reason in the plan often names its steps already: they are not said twice.
   const checks = node.check.length ? some('step', node.check) : '';
+  const waits = (w) => `${w.members.length < node.members.length ? `${w.members.map((m) => `@${m}`).join(' and ')} wait${w.members.length === 1 ? 's' : ''}` : 'Waits'} to switch to ${w.words} ${WAIT_WORDS[w.reason] ?? ''}`.trim() + '.';
   return [
     STATE_WORDS[node.state],
-    `${MAKERS[node.maker] ?? node.maker}, ${node.modelName}${node.effort ? `, thinks ${node.effort}` : ''}, as ${node.members.join(' and ')}.`,
-    node.waiting ? `Waits to switch to ${node.waiting.words} ${WAIT_WORDS[node.waiting.reason] ?? ''}`.trim() + '.' : '',
+    ...node.runs.map((r) => `${MAKERS[r.maker] ?? r.maker}, ${r.modelName}${r.effort ? `, thinks ${r.effort}` : ''}, as ${r.members.join(' and ')}.`),
+    ...(node.waiting ?? []).map(waits),
     node.by === 'person' ? 'You asked for this.' : node.by !== 'coordinator' ? '' : node.post ? 'You asked for someone else, and the coordinator chose.' : 'The coordinator chose this.',
     node.why ? `Your reason: ${sentence(node.why)}` : '',
     planned,
@@ -62,7 +63,8 @@ function build(host) {
   make(header, 'h1', { id: 'who-h1' }, 'Who does what in this quest');
   const models = make(header, 'p', { class: 'models' });
   for (const maker of Object.keys(MAKERS)) {
-    const n = D.nodes.filter((x) => (x.kind === 'agent' || x.kind === 'coordinator') && x.maker === maker).length;
+    // Each agent counts, also two of one line; a line whose agents were all ended counts none.
+    const n = D.nodes.reduce((sum, x) => sum + (x.kind === 'coordinator' && x.maker === maker ? 1 : x.kind === 'agent' && !x.ended ? x.runs.filter((r) => r.maker === maker).reduce((of, r) => of + r.members.length, 0) : 0), 0);
     if (!n) continue;
     const span = make(models, 'span');
     logoUse(make(span, 'svg', { width: 20, height: 20, 'aria-hidden': 'true' }), maker, { width: 20, height: 20 });
@@ -117,7 +119,7 @@ function build(host) {
       make(g, 'path', { class: 'cut', d: `M ${b.x + 40} ${b.y + 12} V ${b.y + b.h - 12}` });
     }
     for (const t of b.texts) make(g, 'text', { class: t.cls, x: t.x, y: t.y }, t.text);
-    if (b.logo) logoUse(g, b.logo.maker, { class: 'logo', x: b.logo.x, y: b.logo.y, width: b.logo.size, height: b.logo.size });
+    for (const l of b.logos) logoUse(g, l.maker, { class: 'logo', x: l.x, y: l.y, width: l.size, height: l.size });
   }
 
   make(root, 'h2', {}, 'Why each one');

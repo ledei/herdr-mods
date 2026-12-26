@@ -6,13 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { setup, running, standIns, planText, THREE_STEPS, TWO } from './fake/side-run.mjs';
 import * as decisions from '../lib/decisions.mjs';
-import { drawingOf, writeDrawing } from '../lib/diagram.mjs';
+import { drawingOf, writeDrawing, drawingLock } from '../lib/diagram.mjs';
 import { layout } from '../lib/diagram/layout.mjs';
-import { swarmPaths, readRun, updateRun } from '../lib/store.mjs';
+import { swarmPaths, readRun, updateRun, withSwarmLock } from '../lib/store.mjs';
 
 // ---- The data the board is drawn from ----
 
@@ -97,8 +97,8 @@ test('diagram: it shows the line that counts now, who chose it, and a switch tha
   const { seq } = await s.make('t77').personPost(s.id, decisions.switchText([{ agent: 'build', maker: 'claude', model: 'sonnet', effort: 'low', why: 'It is faster.' }]), { terminal: 't77', to: ['coordinator'] });
   await s.call('swarm_switch', { name: 'build', provider: 'claude', model: 'sonnet', effort: 'low', person_post: seq });
   const n = node(await drawn(s), 'build');
-  assert.deepEqual([n.maker, n.model, n.effort, n.by, n.post, n.why], ['claude', 'sonnet', 'low', 'person', seq, 'It is faster.']);
-  assert.deepEqual(n.waiting, { words: 'Sonnet · low', reason: 'turn' });
+  assert.deepEqual([n.maker, n.model, n.effort, n.by, n.post, n.why], ['claude', 'opus', 'high', 'person', seq, 'It is faster.']); // what it runs until its turn ends
+  assert.deepEqual(n.waiting, [{ words: 'Sonnet · low', reason: 'turn', members: ['build'] }]);
 });
 
 test('diagram: a box says the model and effort in words, and an agy id gives its effort', async () => {
@@ -154,6 +154,186 @@ test('diagram: a name that looks like code is only data in the board: it closes 
   for (const [tag, times] of [['</x-dc>', 1], ['</script>', 2], ['<!--', 0], ['<img', 0], ['<x-dc>', 1]]) assert.equal(d.html.split(tag).length - 1, times, tag);
 });
 
+// ---- The fix round: the drawing says truthfully who does what ----
+
+test('diagram: a box shows what its agent runs now, also after the coordinator\'s own switch, and both when a line has two', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  await s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'quota' });
+  const box = async () => node(await drawn(s), 'build');
+  const runs = async () => (await box()).runs.map((r) => [r.maker, r.members]);
+  assert.deepEqual([(await box()).maker, await runs()], ['codex', [['codex', ['build']]]]);
+  await s.add('build-2', { step: '1' }); // starts as the approved plan says: another maker than the first one runs now
+  assert.deepEqual(await runs(), [['codex', ['build']], ['claude', ['build-2']]]);
+  await s.call('swarm_kill', { name: 'build-2', force: true });
+  assert.deepEqual(await runs(), [['codex', ['build']]], 'one that was ended is not counted');
+});
+
+test('diagram: while a switch to another maker waits, the box says what runs now', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'working');
+  const { seq } = await s.make('t77').personPost(s.id, decisions.switchText([{ agent: 'build', maker: 'codex', model: 'default', effort: 'default', why: 'x' }]), { terminal: 't77', to: ['coordinator'] });
+  await s.call('swarm_switch', { name: 'build', provider: 'codex', model: 'default', effort: 'default', person_post: seq });
+  const b = node(await drawn(s), 'build');
+  assert.deepEqual([b.maker, b.modelName, b.waiting.map((w) => w.words)], ['claude', 'Opus', ['Codex · Default model']]);
+});
+
+test('diagram: "Done." only for somebody who was there, whatever the lists say about the steps', async () => {
+  const s = setup();
+  const lead = (n) => `${n} (coordinator): claude opus high, because it leads`;
+  const agents = [...TEAM.filter((a) => !a.startsWith('tests')), 'last (judge): claude opus high, because it uses it', lead('housec'), lead('trustc')];
+  s.write(planText({ steps: THREE_STEPS, quests: TWO }).replace(/## Agents\n[^]*?\n\n/, `## Agents\n${agents.map((a) => `- ${a}`).join('\n')}\n\n`));
+  await s.approve();
+  for (const q of ['housec', 'trustc']) await s.add(q);
+  await standIns(s).all(() => ['housec', 'trustc']);
+  const d = await drawn(s);
+  assert.deepEqual(['review', 'last'].map((k) => node(d, k).state), ['waiting', 'waiting']);
+});
+
+test('diagram: one that had finished and was ended is done, one ended before that is not running', async () => {
+  const s = await quest();
+  const state = async (name) => node(await drawn(s), name).state;
+  await s.add('build', { step: '1' });
+  await s.add('ui', { step: '2' });
+  await s.post('build', 'built it');
+  await s.call('swarm_kill', { name: 'build', force: true });
+  await s.call('swarm_kill', { name: 'ui', force: true });
+  assert.deepEqual([await state('build'), await state('ui')], ['done', 'stopped']);
+  // Another takes the place of the one that was ended, on its step, and finishes.
+  await s.add('ui-2', { step: '2' });
+  await s.post('ui-2', 'drawn');
+  await s.call('swarm_kill', { name: 'ui-2', force: true });
+  assert.equal(await state('ui'), 'done');
+});
+
+test('diagram: a box whose agents were all ended says what they ran last, by their own names', async () => {
+  const box = async (s) => { const b = node(await drawn(s), 'build'); return [b.state, b.maker, b.members, b.runs.map((r) => [r.maker, r.members])]; };
+  const codex = async (s, name) => { await s.call('swarm_switch', { name, provider: 'codex', reason: 'quota' }); await s.post(name, 'built it'); await s.call('swarm_kill', { name, force: true }); };
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  await codex(s, 'build'); // switched from Claude, finished, ended
+  assert.deepEqual(await box(s), ['done', 'codex', ['build'], [['codex', ['build']]]]);
+  // The one that was ended unfinished was replaced: the box names the one that finished.
+  const t = await quest();
+  await t.add('build', { step: '1' });
+  await t.call('swarm_kill', { name: 'build', force: true });
+  await t.add('build-2', { step: '1' });
+  await codex(t, 'build-2');
+  assert.deepEqual(await box(t), ['done', 'codex', ['build-2'], [['codex', ['build-2']]]]);
+});
+
+test('diagram: of the ended agents of a line, the box names the newest finished one for each step, else the newest', () => {
+  const ended = (name, provider, step, brief, state = 'done') => ({ name, role: 'builder', provider, model: 'default', effort: 'default', state, ended: true, step, brief });
+  const line = { role: 'builder', provider: 'claude', model: 'opus', effort: 'high', by: 'plan' };
+  const named = (...members) => node(drawingOf({ planNow: { steps: [], lines: { build: line }, waiting: [] }, members }), 'build').runs.map((r) => [r.maker, r.members]);
+  assert.deepEqual(named(), [['claude', ['build']]], "nobody of the line ever started: the plan's line");
+  // Listed newest first: the brief says which is newer. build-4 did not finish, so it does not stand for step 1.
+  assert.deepEqual(named(ended('build-4', 'claude', '1', 4, 'stopped'), ended('build-3', 'agy', '2', 3), ended('build-2', 'codex', '1', 2), ended('build', 'claude', '1', 1)), [['codex', ['build-2']], ['agy', ['build-3']]]);
+  assert.deepEqual(named(ended('build-2', 'codex', '1', 2, 'stopped'), ended('build', 'agy', '1', 1, 'stopped')), [['codex', ['build-2']]], 'none had finished');
+});
+
+test('diagram: one that had finished and was ended is done before the approval too', async () => {
+  const s = setup();
+  s.write(planWith(TEAM));
+  await s.start(); // planned, and not approved yet
+  await s.add('read', { workspace: 'reviewer' });
+  await s.post('read', 'read all of it');
+  await s.call('swarm_kill', { name: 'read', force: true });
+  assert.equal(node(await drawn(s), 'read').state, 'done');
+});
+
+test('diagram: an agent whose chat came back in another terminal is found there', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  const { chatId } = s.members().build;
+  s.end('build', 'exited');
+  s.terminal('t900', { status: 'working', cwd: s.cwd, labels: { 'herdr-chat.chat': chatId } });
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, `${chatId}.json`), JSON.stringify({ chat: chatId, terminal: 't900', cwd: s.cwd, startedAt: 1 }));
+  assert.equal(node(await drawn(s), 'build').state, 'working');
+});
+
+test('diagram: a look that hc answers late does not put an older drawing over a newer one, and only one process writes at a time', async () => {
+  const s = await quest();
+  const { canvas } = await s.srv.diagram(s.id);
+  const state = () => node(dataIn(boardOf(canvas)), 'build').state;
+  let hold, there, slow = true;
+  const held = new Promise((r) => { hold = r; }), reached = new Promise((r) => { there = r; });
+  s.hooks['hc ls'] = async () => { if (slow) { slow = false; there(); await held; } return null; };
+  const old = s.srv.diagram(s.id);
+  await reached;
+  await s.add('build', { step: '1' });
+  const newer = state();
+  hold();
+  await old;
+  assert.equal(state(), newer);
+  // Another process waits for the one that is writing; a post does not wait for its lock.
+  const cli = () => spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs'), 'diagram', s.id], { env: { ...s.env, HC_TERMINAL_ID: 't1' }, encoding: 'utf8', timeout: 30_000 });
+  const second = withSwarmLock(s.appHome, drawingLock(s.id), cli);
+  assert.notEqual(second.status, 0);
+  assert.match(`${second.stdout}${second.stderr}`, /busy/);
+  assert.equal(cli().status, 0);
+});
+
+test('diagram: an agent that posted that it is blocked waits for an answer until it gets one', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'idle');
+  const state = async () => node(await drawn(s), 'build').state;
+  await s.post('build', 'I cannot go on: which database?', { kind: 'blocked' });
+  assert.equal(await state(), 'blocked');
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'the first one' });
+  assert.equal(await state(), 'resting');
+});
+
+test('diagram: a canvas.json that cannot be read is put aside, never written over', async () => {
+  const s = await quest();
+  const { canvas } = await s.srv.diagram(s.id);
+  const file = path.join(canvas, 'canvas.json');
+  const half = JSON.stringify({ v: 3, boards: { 'Mine.dc.html': { x: 3000, y: 0, w: 400, h: 400 } } }).slice(0, -10);
+  fs.writeFileSync(file, half);
+  await s.add('build', { step: '1' });
+  const aside = fs.readdirSync(canvas).filter((f) => f.startsWith('canvas.json.broken-'));
+  assert.equal(aside.length, 1);
+  assert.equal(fs.readFileSync(path.join(canvas, aside[0]), 'utf8'), half);
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).boards['Who.dc.html']);
+});
+
+test('diagram: one that works again after its done post is working', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  await s.post('build', 'built it');
+  s.status('build', 'working');
+  assert.equal(node(await drawn(s), 'build').state, 'working');
+});
+
+test('diagram: a board that has to grow leaves the boards the person added in canvas.json', async () => {
+  const s = await quest();
+  const { canvas } = await s.srv.diagram(s.id);
+  const file = path.join(canvas, 'canvas.json');
+  const had = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const mine = { x: 3000, y: 0, w: 400, h: 400, title: 'mine' };
+  had.boards['Who.dc.html'].h = 900;
+  had.boards['Mine.dc.html'] = mine;
+  fs.writeFileSync(file, JSON.stringify(had));
+  await s.srv.diagram(s.id);
+  const now = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(now.boards['Who.dc.html'].h > 900, 'it grew');
+  assert.deepEqual(now.boards['Mine.dc.html'], mine);
+});
+
+test('diagram: a command that fails still makes the drawing anew', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'idle');
+  const { canvas } = await s.srv.diagram(s.id);
+  s.status('build', 'working'); // no tool command says so
+  await assert.rejects(s.call('swarm_switch', { name: 'nobody', provider: 'codex' }));
+  assert.equal(node(dataIn(boardOf(canvas)), 'build').state, 'working');
+});
+
 // ---- When it is made again ----
 
 test('diagram: it is made again when an agent changes, only once it was asked for, and not when nothing changed', async () => {
@@ -173,7 +353,7 @@ test('diagram: it is made again when an agent changes, only once it was asked fo
   await s.srv.diagram(s.id);
   assert.equal(fs.statSync(path.join(dir, 'Who.dc.html')).mtimeMs, at, 'nothing changed, so nothing was written');
   await s.call('swarm_kill', { name: 'build' });
-  assert.equal(state(), 'waiting', 'after a kill');
+  assert.equal(state(), 'done', 'ended after it had finished');
 });
 
 test('diagram: a switch that waits is drawn when the tool carries it out, and nothing is drawn anew just because it looks', async () => {
@@ -391,7 +571,7 @@ function facts({ steps = 1, quests = 0, leads = true, makers = 1, long = false, 
   for (let i = 0; i < also; i++) add(`designer-${i + 1}`, 'designer');
   const first = stretch('build-1');
   lines[first] = { ...lines[first], by: 'person', post: 12, why: `${code} ${'It is faster and it has done well before. '.repeat(5)}`.slice(0, 200) };
-  waiting.push({ line: first, to: { provider: 'codex', model: 'default', effort: 'default' }, reason: 'turn' });
+  waiting.push({ name: first, line: first, to: { provider: 'codex', model: 'default', effort: 'default' }, reason: 'turn' });
   members.push({ name: first, role: 'builder', state: 'working' }, { name: stretch('prover'), role: 'prover', state: 'blocked' });
   return {
     planNow: { steps: planned, lines, waiting },
@@ -527,6 +707,39 @@ test('diagram in Chrome: the last column and the details read as on the approved
   assert.equal(seen.named.match(/steps 1 and 3/g).length, 1, seen.named);
   assert.match(seen.unnamed, /Checks steps 2 and 4\./, 'a reason that does not name the steps leaves them to be said');
   assert.deepEqual([await measure(page), page.errors], [[], []]);
+});
+
+test('diagram in Chrome: a line with two makers says both, the top counts each agent, and an ended one is not counted', { timeout: 180_000 }, async () => {
+  const page = await chrome();
+  const two = (more) => canvasOf({ steps: 2 }, (f) => {
+    f.planNow.waiting = [{ name: 'build-1-2', line: 'build-1', to: { provider: 'agy', model: 'default', effort: 'default' }, reason: 'turn' }];
+    f.members = [{ name: 'build-1', role: 'builder', provider: 'claude', model: 'opus', effort: 'high', state: 'working' }, { name: 'build-1-2', role: 'builder', provider: 'codex', model: null, state: 'working' }, ...more];
+    return f;
+  });
+  const seen = async () => page.ev(`({
+    who: [...document.querySelectorAll('g[data-node="build-1"] .who, g[data-node="build-1"] .purpose, g[data-node="build-1"] .wait')].map((t) => t.textContent),
+    logos: [...document.querySelectorAll('g[data-node="build-1"] use')].map((u) => u.getAttribute('href')),
+    top: document.querySelector('.models').textContent,
+    says: document.querySelector('[data-detail="build-1"] dd').textContent,
+  })`);
+  await page.open(two([]));
+  const both = await seen();
+  assert.deepEqual(both.who, ['Claude · build-1', 'Opus · high', 'Codex · build-1-2', 'Default model', 'build-1-2 waits to switch to Antigravity ·', 'Default model']);
+  assert.deepEqual(both.logos, ['#logo-claude', '#logo-codex']);
+  assert.match(both.says, /Claude, Opus, thinks high, as build-1\. Codex, Default model, as build-1-2\. @build-1-2 waits to switch to Antigravity · Default model when its turn ends\./);
+  assert.deepEqual([await measure(page), page.errors], [[], []]);
+  // An ended one counts nowhere.
+  await page.open(two([{ name: 'build-1-3', role: 'builder', provider: 'agy', model: null, state: 'done', ended: true }]));
+  assert.equal((await seen()).top, both.top);
+  // Two of a line that run the same thing are two agents at the top, and one line in the box.
+  await page.open(two([{ name: 'build-1-3', role: 'builder', provider: 'codex', model: null, state: 'working' }]));
+  const codex = (top) => Number(/Codex, (\d+) agent/.exec(top)[1]);
+  const three = await seen();
+  assert.deepEqual([codex(three.top), three.who.slice(2, 4)], [codex(both.top) + 1, ['Codex · build-1-2 and build-1-3', 'Default model']]);
+  // A line whose agents were all ended is not counted either: its box says what they ran last, and nobody is there.
+  await page.open(two([{ name: 'build-2', role: 'builder', provider: 'claude', model: 'opus', state: 'done', ended: true }]));
+  const claude = (top) => Number(/Claude, (\d+) agent/.exec(top)[1]);
+  assert.equal(claude((await seen()).top), claude(both.top) - 1);
 });
 
 test('diagram in Chrome: there is nothing to choose or send, and all that can be pressed does something', { timeout: 180_000 }, async () => {
