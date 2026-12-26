@@ -26,14 +26,17 @@ function about(node) {
   const testers = D.steps.filter((s) => node.steps.includes(s.id)).flatMap((s) => s.testers);
   if (node.kind === 'step') return `Nothing is built here.${testers.length ? ` Checked by ${[...new Set(testers)].join(', ')}.` : ''}`;
   const after = [...new Set(D.steps.filter((s) => node.steps.includes(s.id)).flatMap((s) => s.after))].filter((id) => !node.steps.includes(id));
+  const planned = node.by === 'plan' ? sentence(node.reason) : '';
+  // A tester's reason in the plan often names its steps already: they are not said twice.
+  const checks = node.check.length ? some('step', node.check) : '';
   return [
     STATE_WORDS[node.state],
     `${MAKERS[node.maker] ?? node.maker}, ${node.modelName}${node.effort ? `, thinks ${node.effort}` : ''}, as ${node.members.join(' and ')}.`,
     node.waiting ? `Waits to switch to ${node.waiting.words} ${WAIT_WORDS[node.waiting.reason] ?? ''}`.trim() + '.' : '',
     node.by === 'person' ? 'You asked for this.' : node.by !== 'coordinator' ? '' : node.post ? 'You asked for someone else, and the coordinator chose.' : 'The coordinator chose this.',
     node.why ? `Your reason: ${sentence(node.why)}` : '',
-    node.by === 'plan' ? sentence(node.reason) : '',
-    node.check.length ? `Checks ${some('step', node.check)}.` : '',
+    planned,
+    checks && !new RegExp(`${checks}(?!\\d)`, 'i').test(planned) ? `Checks ${checks}.` : '',
     after.length ? `Waits until ${some('step', after)} ${after.length === 1 ? 'is' : 'are'} done.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -107,14 +110,14 @@ function build(host) {
   }
   for (const b of made.boxes) {
     const node = byKey.get(b.key);
-    const g = make(svg, 'g', { 'data-node': b.key, 'data-role': node.kind === 'you' ? 'you' : 'agent', ...(node.state ? { 'data-state': node.state } : {}), 'aria-label': b.label });
+    const g = make(svg, 'g', { 'data-node': b.key, 'data-role': node.kind === 'you' || node.kind === 'end' ? 'you' : 'agent', ...(node.state ? { 'data-state': node.state } : {}), 'aria-label': b.label });
     make(g, 'rect', { class: 'node-box', x: b.x, y: b.y, width: b.w, height: b.h, rx: 6 });
     if (b.numbered) {
       for (const n of b.nums) make(g, 'text', { class: 'num', x: n.x, y: n.y, 'text-anchor': 'middle' }, n.text);
       make(g, 'path', { class: 'cut', d: `M ${b.x + 40} ${b.y + 12} V ${b.y + b.h - 12}` });
     }
     for (const t of b.texts) make(g, 'text', { class: t.cls, x: t.x, y: t.y }, t.text);
-    if (b.logo) logoUse(g, b.logo.maker, { class: 'logo', x: b.logo.x, y: b.logo.y });
+    if (b.logo) logoUse(g, b.logo.maker, { class: 'logo', x: b.logo.x, y: b.logo.y, width: b.logo.size, height: b.logo.size });
   }
 
   make(root, 'h2', {}, 'Why each one');

@@ -59,18 +59,21 @@ export function layout(D, measure) {
     const numbered = node.kind === 'step' || node.col === 'build';
     const tx = numbered ? 54 : 14;
     const tw = w - tx - 12;
+    // Two side by side are narrow: the logo stands beside their name, and the lines under it get the whole width.
+    const beside = w === COL.last.two;
+    const nameW = beside ? tw - 28 : tw, restW = beside ? tw : tw - 30;
     const rows = []; // { cls, text, num? }
     const label = [];
     const add = (cls, text, width, size, weight) => wrap(text, width, measure, size, weight).forEach((t) => rows.push({ cls, text: t }));
-    const name = (text, num) => { label.push(text); const at = rows.length; add('name', text, tw, 14, 600); if (num !== undefined) rows[at].num = num; };
+    const name = (text, num) => { label.push(text); const at = rows.length; add('name', text, nameW, 14, 600); if (num !== undefined) rows[at].num = num; };
     let maker = null;
     if (node.kind === 'you') { name('You approve the plan'); add('purpose', 'then building starts', tw); }
     else if (node.kind === 'end') { name('You read the report'); add('purpose', 'the quest waits for you', tw); }
     else if (node.kind === 'coordinator') {
       maker = node.maker;
       name('Hands out the work');
-      add('who', `${MAKERS[maker] ?? maker} · coordinator`, tw - 30);
-      add('purpose', 'this chat', tw - 30);
+      add('who', `${MAKERS[maker] ?? maker} · coordinator`, restW);
+      add('purpose', 'this chat', restW);
     } else {
       if (numbered) for (const id of node.steps) name(stepOf.get(id)?.name ?? id, id);
       else name(jobOf(node, D.zones));
@@ -78,13 +81,13 @@ export function layout(D, measure) {
       else {
         maker = node.maker;
         const others = node.members.filter((m) => m !== node.key);
-        add('who', `${MAKERS[maker] ?? maker} · ${node.key}${others.length ? ` and ${others.join(', ')}` : ''}`, tw - 30);
-        add('purpose', [node.modelName, node.effort].filter(Boolean).join(' · '), tw - 30);
-        if (node.waiting) add('wait', `Waits to switch to ${node.waiting.words}`, tw - 30);
+        add('who', `${MAKERS[maker] ?? maker} · ${node.key}${others.length ? ` and ${others.join(', ')}` : ''}`, restW);
+        add('purpose', [node.modelName, node.effort].filter(Boolean).join(' · '), restW);
+        if (node.waiting) add('wait', `Waits to switch to ${node.waiting.words}`, restW);
       }
     }
     const h = Math.max(min, rows.length * LINE + 24);
-    return { key: node.key, label: label.join(' · '), x, y: 0, w, h, tx, rows, maker, numbered };
+    return { key: node.key, label: label.join(' · '), x, y: 0, w, h, tx, rows, maker, numbered, beside };
   }
   function place(b, y) {
     b.y = Math.round(y);
@@ -93,7 +96,8 @@ export function layout(D, measure) {
     b.nums = b.rows.flatMap((r, i) => (r.num === undefined ? [] : [{ text: r.num, x: b.x + 26, y: ty + i * LINE + 1 }]));
     if (b.nums.length === 1) b.nums[0].y = b.y + Math.round(b.h / 2) + 6; // one number stands in the middle of its box
     const first = b.rows.findIndex((r) => r.cls !== 'name');
-    b.logo = b.maker ? { maker: b.maker, x: b.x + b.w - 38, y: ty + first * LINE - 9 } : null;
+    const size = b.beside ? 20 : 24;
+    b.logo = b.maker ? { maker: b.maker, size, x: b.x + b.w - size - 14, y: b.beside ? ty - 16 : ty + first * LINE - 9 } : null;
     boxes.set(b.key, b);
     return b;
   }

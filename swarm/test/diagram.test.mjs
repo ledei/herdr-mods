@@ -491,6 +491,26 @@ test('diagram in Chrome: a plan that cannot be read is said on the board, with w
   assert.deepEqual([await measure(page), page.errors], [[], []]);
 });
 
+test('diagram in Chrome: the last column and the details read as on the approved board', { timeout: 180_000 }, async () => {
+  const page = await chrome();
+  await page.open(canvasOf({ steps: 4 }, (f) => {
+    f.planNow.lines['challenger-b'] = { role: 'challenger', provider: 'agy', model: 'gemini-4-hydrogen', effort: 'xhigh', by: 'plan' };
+    f.reasons['test-a'] = 'It tests steps 1 and 3.';
+    return f;
+  }));
+  const seen = await page.ev(`({
+    model: [...document.querySelectorAll('g[data-node="challenger-b"] .purpose')].map((t) => t.textContent),
+    report: document.querySelector('g[data-node="@end"]').dataset.role,
+    named: document.querySelector('[data-detail="test-a"] dd').textContent,
+    unnamed: document.querySelector('[data-detail="test-b"] dd').textContent,
+  })`);
+  assert.deepEqual(seen.model, ['Gemini 4 Hydrogen · xhigh'], 'the model stands on one line beside the logo');
+  assert.equal(seen.report, 'you', 'the report is yours to read, outlined as the box where you approve');
+  assert.equal(seen.named.match(/steps 1 and 3/g).length, 1, seen.named);
+  assert.match(seen.unnamed, /Checks steps 2 and 4\./, 'a reason that does not name the steps leaves them to be said');
+  assert.deepEqual([await measure(page), page.errors], [[], []]);
+});
+
 test('diagram in Chrome: there is nothing to choose or send, and all that can be pressed does something', { timeout: 180_000 }, async () => {
   for (const file of ['draw.js', 'layout.mjs']) assert.doesNotMatch(fs.readFileSync(path.join(import.meta.dirname, '..', 'lib', 'diagram', file), 'utf8'), /postMessage|localStorage|sessionStorage|fetch\(|textarea/i, file);
   const page = await chrome();
