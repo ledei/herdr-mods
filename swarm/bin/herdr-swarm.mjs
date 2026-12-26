@@ -6262,12 +6262,18 @@ export function createServer({
       const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
       return last?.kind === 'blocked' && !posts.some((p) => p.seq > last.seq && p.from !== 'watchdog' && p.to.includes(name));
     };
+    const finished = (name, m) => {
+      // With a lane the lists decide, and whoever has read before the approval still answers the plan.
+      if ((m.lane && lists) || (m.status !== 'killed' && beforeApproval(plan))) return Boolean(finishedWhy(name, m, posts, lists, plan));
+      // One more post undoes no done post. A "blocked" one does.
+      return posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0) && ['done', 'blocked'].includes(p.kind))?.kind === 'done';
+    };
     const stateOf = (name, m) => {
-      if (m.status === 'killed') return finishedWhy(name, m, posts, lists, plan) ? 'done' : 'stopped';
+      if (m.status === 'killed') return finished(name, m) ? 'done' : 'stopped';
       const t = live[m.terminal];
       if (isLiveTerm(t) && t.status === 'blocked') return 'blocked';
       if (isLiveTerm(t) && ['working', 'starting'].includes(t.status)) return 'working';
-      if (finishedWhy(name, m, posts, lists, plan)) return 'done';
+      if (finished(name, m)) return 'done';
       if (terminals.length && !isLiveTerm(t)) return 'stopped'; // hc that says nothing stops nobody
       return asks(name, m) ? 'blocked' : 'resting';
     };

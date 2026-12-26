@@ -9,7 +9,7 @@ import { BIN, GROWN, planText, running, setup, standIns, THREE_STEPS, TWO, until
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { changedLines } from '../lib/plan-versions.mjs';
-import { swarmPaths, updateRun } from '../lib/store.mjs';
+import { swarmPaths, updatePlan, updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
 
@@ -1714,4 +1714,45 @@ test('silent: a chat that stays silent is switched after two minutes, over sever
   s.c.at += 20_000;
   await look(s.srv);
   assert.deepEqual([s.ops.length, s.switched().length], [1, 1]);
+});
+
+test('diagram: after the tool\'s own switch at a quota limit the box no longer says that the person asked for it', async () => {
+  const s = await quest();
+  updatePlan(s.appHome, s.id, (p) => { p.autoFailover = true; });
+  await s.add('build');
+  await s.switch('build', 'codex', 'default', 'default', 'Codex reads faster.');
+  const box = async () => {
+    const { canvas } = await s.srv.diagram(s.id);
+    return JSON.parse(/^ *const D = (.*);$/m.exec(fs.readFileSync(path.join(canvas, 'Who.dc.html'), 'utf8'))[1]).nodes.find((n) => n.key === 'build');
+  };
+  assert.deepEqual([(await box()).maker, (await box()).by], ['codex', 'person']);
+  s.of('build').limit = true;
+  s.srv.touchWatchdog(s.id);
+  await s.srv.runWatchdogTick();
+  const after = await box();
+  assert.notEqual(after.maker, 'codex', 'the tool moved it');
+  assert.deepEqual([after.by, after.post, after.why], [undefined, undefined, undefined]);
+});
+
+test('silent: a look that slept through its own claim leaves the claim of the process that took over alone', async () => {
+  const c = { at: Date.now() };
+  const s = await working({}, { now: () => c.at });
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  s.jobs('build', null);
+  s.busy('build', false);
+  const held = [], inspect = s.hooks['host inspect'];
+  s.hooks['host inspect'] = async (args) => { await new Promise((r) => held.push(r)); return inspect(args); };
+  const slept = s.make('t1').tick();
+  await until(() => held.length === 2, 'the first look asks the chat');
+  c.at += 200_000; // longer than a claim holds
+  const awake = s.make('t1').tick();
+  await until(() => held.length === 4, 'another process took over');
+  const { claim } = s.run().switches.waiting[0];
+  for (const go of held.splice(0, 2)) go();
+  await slept;
+  assert.deepEqual(s.run().switches.waiting[0].claim, claim, 'a third process would give the order a second time');
+  for (const go of held.splice(0)) go();
+  await awake;
+  assert.equal(s.run().switches.waiting[0].claim, undefined);
 });

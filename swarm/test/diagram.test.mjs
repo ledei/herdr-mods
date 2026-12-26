@@ -794,3 +794,109 @@ test('diagram in Chrome: a newer drawing swapped in keeps what was open, and sta
   assert.equal(await page.ev(`document.querySelectorAll('g[aria-pressed="true"]').length`), 0);
   assert.deepEqual(page.errors, []);
 });
+
+// ---- The second fix round: who chose is said only of what runs, and finished stays finished ----
+
+/** The words the details show, as the board itself writes them. */
+const wordsOf = (d, key) => {
+  const part = (name) => fs.readFileSync(path.join(import.meta.dirname, '..', 'lib', 'diagram', name), 'utf8').replace(/^export /gm, '');
+  return new Function('D', 'key', `${part('layout.mjs')}\n${part('draw.js')}\nreturn about(D.nodes.find((n) => n.key === key));`)(d, key);
+};
+const chose = async (s, name, maker, model, effort, why) => {
+  const { seq } = await s.make('t77').personPost(s.id, decisions.switchText([{ agent: name, maker, model, effort, why }]), { terminal: 't77', to: ['coordinator'] });
+  return s.call('swarm_switch', { name, provider: maker, model, effort, person_post: seq });
+};
+const asked = /You asked for|Your reason|The coordinator chose/;
+
+test('diagram: after the coordinator\'s own switch the box no longer says that the person asked for it', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'idle'); // so that the switch is carried out at once
+  await chose(s, 'build', 'claude', 'sonnet', 'default', 'Sonnet is enough.');
+  assert.match(wordsOf(await drawn(s), 'build'), /Claude, Sonnet, as build\. You asked for this\. Your reason: Sonnet is enough\./);
+  await s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'quota' });
+  const words = wordsOf(await drawn(s), 'build');
+  assert.match(words, /Codex, Default model, as build\./);
+  assert.doesNotMatch(words, asked);
+});
+
+test('diagram: one that ended before the person chose does not say that they asked for what it ran', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  await s.call('swarm_kill', { name: 'build', force: true });
+  await chose(s, 'build', 'codex', 'default', 'default', 'Codex reads faster.');
+  const d = await drawn(s);
+  assert.equal(node(d, 'build').maker, 'claude');
+  assert.doesNotMatch(wordsOf(d, 'build'), asked);
+});
+
+test('diagram: who chose is said while the switch still waits', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'working');
+  await chose(s, 'build', 'codex', 'default', 'default', 'Codex reads faster.');
+  assert.match(wordsOf(await drawn(s), 'build'), /Claude, Opus, thinks high, as build\. Waits to switch to Codex · Default model when its turn ends\. You asked for this\. Your reason: Codex reads faster\./);
+});
+
+test('diagram: who chose is said when maker, model and effort are the line\'s, also under the model\'s full name', () => {
+  const said = (line, ran) => wordsOf(drawingOf({ planNow: { steps: [], lines: { build: { role: 'builder', provider: 'claude', model: 'opus', effort: 'high', post: 7, why: 'it is faster', ...line } }, waiting: [] }, members: [{ name: 'build', role: 'builder', provider: 'claude', model: 'opus', effort: 'high', state: 'working', ...ran }] }), 'build');
+  const person = /You asked for this\. Your reason: It is faster\./;
+  assert.match(said({ by: 'person' }, {}), person);
+  assert.match(said({ by: 'person' }, { model: 'claude-opus-5-6' }), person);
+  assert.match(said({ by: 'coordinator' }, {}), /You asked for someone else, and the coordinator chose\./);
+  for (const ran of [{ provider: 'codex' }, { model: 'sonnet' }, { effort: 'low' }, { model: null }]) assert.doesNotMatch(said({ by: 'person' }, ran), asked, JSON.stringify(ran));
+  assert.doesNotMatch(said({ by: 'coordinator' }, { model: 'sonnet' }), asked);
+  // Two of the line, and only one of them runs what was asked: it is not said of both.
+  const two = drawingOf({ planNow: { steps: [], lines: { build: { role: 'builder', provider: 'claude', model: 'opus', effort: 'high', post: 7, by: 'person' } }, waiting: [] }, members: [{ name: 'build', role: 'builder', provider: 'claude', model: 'opus', effort: 'high', state: 'working' }, { name: 'build-2', role: 'builder', provider: 'codex', state: 'working' }] });
+  assert.doesNotMatch(wordsOf(two, 'build'), asked);
+});
+
+test('diagram: one that said it is done stays done after one more post, until it is blocked or briefed anew', async () => {
+  const s = await quest();
+  const state = async () => node(await drawn(s), 'build').state;
+  await s.add('build', { step: '1' });
+  s.status('build', 'idle');
+  await s.post('build', 'built it');
+  await s.post('build', 'yes, that file too', { kind: 'message' });
+  assert.equal(await state(), 'done', 'still there, after an answer');
+  s.status('build', 'working');
+  assert.equal(await state(), 'working');
+  s.status('build', 'idle');
+  await s.post('build', 'which database?', { kind: 'blocked' });
+  assert.equal(await state(), 'blocked');
+  await s.post('coordinator', 'the small one', { to: ['build'], kind: 'message' });
+  assert.equal(await state(), 'resting', 'a blocked post undoes done, also once answered');
+  await s.post('build', 'done now');
+  await s.post('build', 'and tidied', { kind: 'message' });
+  await s.call('swarm_kill', { name: 'build', force: true });
+  assert.equal(await state(), 'done', 'ended');
+  await s.add('build', { step: '1' });
+  s.status('build', 'idle');
+  assert.equal(await state(), 'resting', 'a new brief');
+});
+
+test('diagram: a post goes on while another process holds the drawing\'s lock', async () => {
+  const s = await quest();
+  await s.srv.diagram(s.id);
+  const post = () => spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs'), 'call', 'swarm_post', JSON.stringify({ swarm_id: s.id, from: 'coordinator', text: 'it goes on' })], { env: { ...s.env, HC_TERMINAL_ID: 't1' }, encoding: 'utf8', timeout: 30_000 });
+  const r = withSwarmLock(s.appHome, drawingLock(s.id), post);
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.ok(s.posts().some((p) => p.text === 'it goes on'));
+});
+test('diagram: one that was ended unfinished is not done because another finished a different step', () => {
+  const ended = (name, step, brief, state) => ({ name, role: 'builder', provider: 'claude', model: 'opus', effort: 'high', state, ended: true, step, brief });
+  const line = { role: 'builder', provider: 'claude', model: 'opus', effort: 'high', by: 'plan' };
+  const state = (...members) => node(drawingOf({ planNow: { steps: [], lines: { build: line }, waiting: [] }, members }), 'build').state;
+  assert.equal(state(ended('build', '1', 1, 'stopped'), ended('build-2', '2', 2, 'done')), 'stopped');
+  assert.equal(state(ended('build', '1', 1, 'stopped'), ended('build-2', '1', 2, 'done')), 'done');
+});
+test('diagram: a Pause makes the drawing anew, and a switch then waits for Resume', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'working');
+  const { seq } = await s.make('t77').personPost(s.id, decisions.switchText([{ agent: 'build', maker: 'codex', model: 'default', effort: 'default', why: 'x' }]), { terminal: 't77', to: ['coordinator'] });
+  await s.call('swarm_switch', { name: 'build', provider: 'codex', model: 'default', effort: 'default', person_post: seq });
+  const { canvas } = await s.srv.diagram(s.id);
+  await s.make('t77').pause(s.id, { terminal: 't77' });
+  assert.equal(node(dataIn(boardOf(canvas)), 'build').waiting[0].reason, 'paused');
+});
