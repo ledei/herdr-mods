@@ -942,6 +942,27 @@ test("step list: closed it is as wide as its words, open as wide as there is roo
   } finally { hooks.deregister(); }
 });
 
+test("step list: the limit of the bar's word is counted from the room in the chat, not from the bar, which is only as wide as its words", async () => {
+  const { view, cx, hooks } = await setup();
+  const before = globalThis.window;
+  try {
+    // No text is laid out here: this is the limit the word gets, not how wide it is.
+    const limit = (q, room) => {
+      globalThis.window = { viewport_size: () => ({ width: room + 16, height: 800 }) };
+      let most = null;
+      walk(show(view, cx, q), (n) => { if (n.children.includes(q.list.bar.word)) most = n.calls.find((c) => c[0] === "max_w")?.[1]; });
+      return most;
+    };
+    globalThis.__terminals = [{ address: "t1", cwd: "/repo" }, { address: "t9" }];
+    const unread = LIST({ record: null }), asks = LIST({ bo: { dialog: { title: "Go?" } } });
+    assert.deepEqual([unread, asks].map((q) => q.list.bar.word), ["Can't read the steps", "bo asks you"]);
+    assert.deepEqual([480, 304, 264].map((room) => limit(unread, room)), [287, 178, 153]);
+    // Beside a button there is less: 80 for Answer and its gaps. What is left holds the dot, the arrow and the gaps (72).
+    assert.deepEqual([480, 304, 264].map((room) => limit(asks, room)), [238, 128, 104]);
+    for (const room of [480, 304, 264]) assert.ok(limit(asks, room) + 72 + 80 <= room, `${room}`);
+  } finally { globalThis.window = before; hooks.deregister(); }
+});
+
 test("the finished bar has no number when the steps cannot be read, and an older quest keeps Complete quest", async () => {
   const { view, cx, hooks } = await setup();
   try {
