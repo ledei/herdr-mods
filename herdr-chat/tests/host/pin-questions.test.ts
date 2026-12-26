@@ -1070,6 +1070,120 @@ test("a pins file whose questions are no list: the host starts, the poster is th
   }
 });
 
+/** A chat folder with a pins file from an earlier host: a poster, a pin and an open question. */
+function pinned() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pin-host-")));
+  const file = join(dir, "state", "pins", "c.json");
+  const b = new PinBoard(file);
+  b.write("you", "## Goal\nShip the gate", 0);
+  b.pin({ text: "Never push.", author: "You", by: "you", ts: 1 });
+  b.ask({ kind: "input", title: "Which port?" }, { asked: "pin", session: HERE });
+  return { dir, file, key: b.key, bytes: () => readFileSync(file, "utf8"), kept: () => readdirSync(join(dir, "state", "pins")).filter((f) => f !== "c.json").sort() };
+}
+const notices = (r: Rig) => r.chat.timeline.items.flatMap((i) => (i.kind === "notice" && /pinned/i.test(i.text) ? [i.text] : []));
+const tea = { answers: { q0: "Tea" } };
+
+test("a pins file that can't be read: never written over or renamed, said once, a question and Stop work; read again, all of it is there", async () => {
+  const f = pinned(), was = f.bytes();
+  chmodSync(f.file, 0);
+  const r = await rig({ dir: f.dir });
+  r.run();
+  const a = r.ask("1");
+  assert.equal(r.chat.state.dialog?.id, a, "a question right after the start is a card");
+  await r.op("dialog_answer", { dialog: a, answers: { q0: "Tea" } });
+  const b = r.ask("2");
+  await r.op("abort");
+  assert.deepEqual([r.answers, r.chat.state.phase, r.chat.state.dialog], [[["1", tea], ["2", { cancelled: true }]], "idle", null]);
+  for (const [op, args, from] of [["pin_poster", { text: "New", rev: r.chat.state.pins!.rev }], ["pin_poster", { append: "New" }], ["pin_message", { text: "New" }], ["pin_poster", { append: "New" }, AGENT], ["pin_ask", { text: "New?" }, AGENT], ["pins", {}, AGENT]] as const)
+    await assert.rejects(r.op(op, args, from ?? PERSON), /can't be read right now.*EACCES/, op);
+  await r.op("send", { text: "go on" });
+  assert.equal(r.prompts.at(-1)!.text, "go on", "no word to the agent of a pin nobody can read");
+  assert.equal(notices(r).length, 1, "said once");
+  assert.match(notices(r)[0]!, /can't be read right now.*EACCES.*nothing is written over it/i);
+  chmodSync(f.file, 0o600);
+  assert.deepEqual([f.bytes(), f.kept()], [was, []], "the file is as it was, byte for byte");
+
+  const typed = r.chat.state.pins!.rev;
+  await assert.rejects(r.op("pin_poster", { text: "Typed on the empty card", rev: typed }), /read again/, "it would replace a poster the person never saw");
+  const p = r.chat.state.pins!;
+  assert.deepEqual([p.poster, p.pins.map((x) => x.text), p.questions.map((q) => q.title)], ["## Goal\nShip the gate", ["Never push."], ["Drink", "Drink", "Which port?"]]);
+  assert.deepEqual([r.q(a).answer, r.q(b).ended], [tea, "stopped"], "what was asked meanwhile is kept beside it");
+  await r.op("pin_poster", { append: "- one more" });
+  const disk = new PinBoard(f.file);
+  assert.deepEqual([disk.view().poster, disk.key, disk.view().questions.length], ["## Goal\nShip the gate\n- one more", f.key, 3]);
+  assert.equal(notices(r).length, 1);
+});
+
+test("a pins file that can be read again a moment later: the next question or message brings the whole poster back, to the agent too", async () => {
+  const f = pinned();
+  chmodSync(f.file, 0);
+  const r = await rig({ dir: f.dir });
+  assert.equal(r.chat.state.pins!.poster, "");
+  chmodSync(f.file, 0o600);
+  await r.op("send", { text: "hello" });
+  assert.match(r.prompts[0]!.text, /Ship the gate[\s\S]*Never push/);
+  assert.equal(r.chat.state.pins!.poster, "## Goal\nShip the gate");
+  r.run();
+  r.echo();
+  assert.equal(r.chat.timeline.items.findLast((i) => i.kind === "user")!.text, "hello", "the tail is not in the bubble");
+
+  const g = pinned();
+  chmodSync(g.file, 0);
+  const b = new PinBoard(g.file);
+  chmodSync(g.file, 0o600);
+  ask(b);
+  assert.deepEqual([new PinBoard(g.file).view().poster, b.view().questions.length], ["## Goal\nShip the gate", 2], "a question alone does it, and loses nothing");
+});
+
+for (const [what, broken] of Object.entries({ "cut off": '{"poster":"## Goal\\nSh', "an empty file": "", "no object": "[1]", "null": "null" })) {
+  test(`a pins file whose content is broken (${what}) is kept under a new name each time, said once with the name, and the pin starts empty`, async () => {
+    const f = pinned();
+    writeFileSync(f.file, broken);
+    const r = await rig({ dir: f.dir });
+    r.run();
+    const id = r.ask("1");
+    assert.equal(r.q(id).state, "waiting");
+    await r.op("pin_poster", { text: "New goal", rev: r.chat.state.pins!.rev });
+    const [first, ...none] = f.kept();
+    assert.deepEqual([none, readFileSync(join(f.dir, "state", "pins", first!), "utf8")], [[], broken]);
+    assert.equal(notices(r).length, 1);
+    assert.ok(notices(r)[0]!.includes(first!), notices(r)[0]);
+    assert.equal(new PinBoard(f.file).view().poster, "New goal");
+
+    writeFileSync(f.file, "broken again");
+    new PinBoard(f.file);
+    const both = f.kept();
+    assert.equal(both.length, 2, "the first is still there");
+    assert.deepEqual(both.map((x) => readFileSync(join(f.dir, "state", "pins", x), "utf8")).sort(), [broken, "broken again"].sort());
+  });
+}
+
+test("a broken pins file that can't be renamed is left as it is, like one that can't be read, until it can", async () => {
+  const f = pinned();
+  writeFileSync(f.file, "broken");
+  const at = join(f.dir, "state", "pins");
+  chmodSync(at, 0o500);
+  const r = await rig({ dir: f.dir });
+  r.run();
+  const id = r.ask("1");
+  await r.op("dialog_answer", { dialog: id, answers: { q0: "Tea" } });
+  assert.deepEqual(r.answers, [["1", tea]]);
+  await assert.rejects(r.op("pin_poster", { append: "New" }), /can't be read right now/);
+  assert.deepEqual([f.bytes(), f.kept(), notices(r).length], ["broken", [], 1]);
+  assert.ok(r.logged.some((l) => /EACCES/.test(l)));
+  chmodSync(at, 0o700);
+  await r.op("pin_poster", { append: "New" });
+  assert.deepEqual([f.kept().length, new PinBoard(f.file).view().poster, r.q(id).answer], [1, "New", tea]);
+  assert.ok(notices(r)[1]!.includes(f.kept()[0]!), "now it has a name to say");
+});
+
+test("no pins file is a new chat: nothing is said", async () => {
+  const r = await rig();
+  r.run();
+  r.ask("1");
+  assert.deepEqual([notices(r), r.logged], [[], []]);
+});
+
 test("the start note is given to an agent only in a chat that has a pin", async () => {
   assert.equal((await rig()).started[0]?.note?.(), START_NOTE);
   assert.equal((await rig({ stateDir: false })).started[0]?.note?.() ?? null, null);

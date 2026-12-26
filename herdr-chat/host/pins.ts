@@ -7,8 +7,8 @@
 // store as a <chat-poster> tail on its next prompt, signed with the chat's key. The key is not sent to the agent,
 // but sits in the pins file, readable by the same OS user (protocol.md).
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, renameSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IS_WIN } from "./platform.ts";
 import { atomicWrite } from "./registry.ts";
@@ -344,6 +344,8 @@ export function stripStartNote(text: string): string {
 
 // ---------------------------------------------------------------- the store
 
+/** The rev of the empty poster shown while the file can't be read: nothing may be written from it. */
+const UNREAD = -1;
 const empty = (): Stored => ({ secret: randomBytes(32).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], questions: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
 
 export class PinBoard {
@@ -352,15 +354,48 @@ export class PinBoard {
   private typingAt = -Infinity;
   private now: () => number;
   private log: (msg: string) => void;
+  /** Why the file, which is there, can't be read now. While it is set nothing is written: what the file has is not in memory. */
+  private unread: string | null = null;
+  /** What the person has to hear of the file, until it is taken (`takeTrouble`). */
+  private trouble: string | null = null;
 
   constructor(file: string, now: () => number = Date.now, log: (msg: string) => void = () => {}) {
     this.file = file;
     this.now = now;
     this.log = log;
     this.s = empty();
+    this.load();
+  }
+
+  /** Reads the file. The questions asked while it couldn't be read stay, beside its own. */
+  private load(): void {
+    const asked = this.s.questions;
+    let text: string | null = null;
     try {
-      if (existsSync(file)) this.s = { ...empty(), ...(JSON.parse(readFileSync(file, "utf8")) as Partial<Stored>) };
-    } catch {}
+      text = readFileSync(this.file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return this.cantRead((e as Error).message);
+    }
+    let had: Partial<Stored> = {};
+    let kept: string | null = null;
+    if (text !== null) {
+      try {
+        had = JSON.parse(text);
+        if (!had || typeof had !== "object" || Array.isArray(had)) throw new Error("no object");
+      } catch {
+        had = {};
+        kept = `${this.file}.broken-${this.now()}-${randomBytes(4).toString("hex")}`;
+        try {
+          renameSync(this.file, kept);
+        } catch (e) {
+          return this.cantRead(`its content is broken, and it can't be put aside: ${(e as Error).message}`);
+        }
+      }
+    }
+    this.unread = null;
+    this.trouble = kept && `The content of the Pinned card's file is broken, so the card starts empty. The old file is kept as ${basename(kept)}, in ${dirname(kept)}.`;
+    if (this.trouble) this.log(this.trouble);
+    this.s = { ...empty(), ...had };
     if (!Array.isArray(this.s.questions)) this.s.questions = [];
     delete (this.s as { key?: string }).key; // an old file's key went out in its tails: never a secret
     // The last host may have been killed: nothing it waited for, or had on its way, still is.
@@ -368,8 +403,38 @@ export class PinBoard {
       if (q.state === "waiting") this.end(q, "restart");
       if (q.delivery === "sending") q.delivery = "undelivered";
     }
+    this.s.questions = [...asked, ...this.s.questions];
     // Edits that waited when the last host stopped: nobody is typing now.
     if (this.s.pending.length) this.drain();
+  }
+
+  private cantRead(why: string): void {
+    if (this.unread === null) {
+      this.trouble = `The Pinned card can't be read right now (${why}). Nothing is written over it, and it comes back when its file can be read. Until then nothing new can be pinned.`;
+      this.log(this.trouble);
+      this.s.rev = UNREAD;
+    }
+    this.unread = why;
+  }
+
+  /** Tries a file that couldn't be read again. True: it is back. */
+  retry(): boolean {
+    if (this.unread === null) return false;
+    this.load();
+    return this.unread === null;
+  }
+
+  /** For what needs the poster and the pins themselves: an error while they can't be read. */
+  ready(): void {
+    this.retry();
+    if (this.unread !== null) throw new Error(`The Pinned card can't be read right now, so nothing is changed: ${this.unread}`);
+  }
+
+  /** What the person has to hear, once. */
+  takeTrouble(): string | null {
+    const t = this.trouble;
+    this.trouble = null;
+    return t;
   }
 
   /** The key of this chat's tails. */
@@ -435,6 +500,8 @@ export class PinBoard {
   write(who: Who, text: string, baseRev: number): { rev: number; waiting: boolean } {
     text = String(text).replace(/\r\n?/g, "\n");
     if (!Number.isInteger(baseRev)) throw new Error("A write of the poster needs the rev it started from (--rev: herdr-chat pin shows it).");
+    this.ready();
+    if (baseRev === UNREAD) throw new Error("The Pinned card has been read again, and it isn't the empty one you started from. Copy what you wrote, open the card again and add it there.");
     const base = this.textAt(baseRev, who);
     if (who === "you") {
       this.typingAt = this.now();
@@ -462,6 +529,7 @@ export class PinBoard {
    * would keep both lines. Returns the line's place now, or null when it is not the line pressed.
    */
   check(line: number, rev: number, done: boolean): number | null {
+    this.ready();
     // A press is not typing: what the agent wrote meanwhile lands first, and the press is judged against it.
     for (const p of this.s.pending.splice(0)) this.agentApply(p.base, p.text);
     const base = this.s.history.find((h) => h.rev === rev)?.text.split("\n");
@@ -511,7 +579,7 @@ export class PinBoard {
   drain(): boolean {
     if (!this.s.pending.length || this.typing()) return false;
     for (const p of this.s.pending.splice(0)) this.agentApply(p.base, p.text);
-    this.save();
+    this.note();
     return true;
   }
 
@@ -536,6 +604,7 @@ export class PinBoard {
   }
 
   pin(p: { text: string; author: string; by: Who; ts: number | null; item?: string }): Pin {
+    this.ready();
     const pin: Pin = { id: `p-${randomBytes(4).toString("hex")}`, text: stripPosterTail(String(p.text), this.s.secret).slice(0, MAX_PIN), author: p.author, by: p.by, at: this.now(), ts: p.ts, ...(p.item ? { item: p.item } : {}) };
     this.s.pins = [pin, ...this.s.pins.filter((x) => !(x.text === pin.text && x.author === pin.author))].slice(0, MAX_PINS);
     if (p.by === "agent") this.s.unseen++;
@@ -555,6 +624,7 @@ export class PinBoard {
 
   /** Keeps a question; its id here. `near`: the text of `item`, the message before it. One that can't be saved is an error, and not kept. */
   ask(body: QuestionBody, o: { asked: "wait" | "pin"; session: SessionKey; private?: boolean; timeoutAt?: number; item?: string; near?: string }): string {
+    this.retry();
     const q: Kept = {
       ...body, id: `q-${randomBytes(6).toString("hex")}`, asked: o.asked, at: this.now(), state: o.asked === "wait" ? "waiting" : "open", closed: false, private: o.private === true, session: o.session,
       ...(o.timeoutAt !== undefined ? { timeoutAt: o.timeoutAt } : {}), ...(o.item ? { item: o.item, near: (o.near ?? "").slice(0, MAX_PIN) } : {}),
@@ -565,6 +635,8 @@ export class PinBoard {
     try {
       this.save();
     } catch (e) {
+      // Asked while the file can't be read: kept here, and saved beside what the file has when it is back.
+      if (this.unread !== null && o.asked === "wait") return q.id;
       Object.assign(this.s, { questions, unseen });
       throw e;
     }
@@ -577,6 +649,7 @@ export class PinBoard {
 
   /** `f` tells what has happened, which holds whether it can be saved or not. */
   private change(id: string, f: (q: Kept) => boolean | void): void {
+    this.retry();
     const q = this.s.questions.find((x) => x.id === id);
     if (q && f(q) !== false) this.note();
   }
@@ -587,6 +660,7 @@ export class PinBoard {
    * a message must not go twice.
    */
   private act(id: string, f: (q: Kept) => void): void {
+    this.retry();
     const i = this.s.questions.findIndex((x) => x.id === id);
     const q = this.s.questions[i];
     if (!q || q.state === "waiting") return this.change(id, f);
@@ -724,6 +798,7 @@ export class PinBoard {
   }
 
   private save(): void {
+    if (this.unread !== null) throw new Error(`the Pinned card can't be read right now: ${this.unread}`);
     atomicWrite(this.file, JSON.stringify(this.s) + "\n");
   }
 }

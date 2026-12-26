@@ -862,6 +862,17 @@ the registry's token, so this holds against the agent's tools, not against code 
   text, so nothing the agent or a message (an `hc send` from another agent) writes can hide other text from the person.
 - `write` needs `--rev`, the rev the agent read (the tail's or `herdr-chat pin`'s).
 
+### A pins file that is there but can't be used
+
+- **It can't be read now** (no permission, a disk error). It is never renamed or written over. The host tries it again
+  before each save, op and prompt. Until it can: `pins` is an empty poster with `rev: -1`, a change of the poster, a new
+  pin, `pin_ask` and an agent's `pins` are errors that say why, and the agent gets no tail. A question an agent waits for
+  is asked and answered as ever, kept in memory only. Then the file's poster, pins and history are back, with those
+  questions beside its own. A write from `rev: -1` stays refused: its writer never saw the poster.
+- **Its content is broken** (no JSON object; an empty file too). It is renamed to `<chat>.json.broken-<time>-<random>`
+  beside itself, and the pin starts empty. If it can't be renamed, it is as one that can't be read.
+- The person hears of either once, by a `warning` notice of the host (the second with the new name); the log has it too.
+
 ## v3.15: pictures in an answer (additive)
 
 A Markdown image in an assistant message is a block of its own, where the agent wrote it:

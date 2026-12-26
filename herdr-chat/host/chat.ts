@@ -310,6 +310,7 @@ export class Chat {
     this.state.pins = this.pinsView();
     this.state.commands = this.menu();
     this.git = new GitWatch(opts.cwd, (git) => this.set({ git }), opts.log);
+    this.tellTrouble();
   }
 
   /** The agent's own commands, from the last `commands()`. */
@@ -334,6 +335,7 @@ export class Chat {
 
   private newTimeline(): Timeline {
     const t = this.makeTimeline();
+    this.pins?.retry(); // its key takes the tails off the history
     t.posterKey = this.pins?.key ?? null;
     return t;
   }
@@ -2257,6 +2259,7 @@ export class Chat {
 
   private requirePins(): PinBoard {
     if (!this.pins) throw new Error("This chat keeps no pins (no state dir)");
+    if (this.pins.retry()) this.refreshPins();
     return this.pins;
   }
 
@@ -2271,7 +2274,16 @@ export class Chat {
   }
 
   private refreshPins(): void {
-    if (this.pins) this.set({ pins: this.pinsView() });
+    if (!this.pins) return;
+    this.set({ pins: this.pinsView() });
+    this.timeline.posterKey = this.pins.key; // another one once a file that couldn't be read is back
+    this.tellTrouble();
+  }
+
+  /** The pins file can't be read, or was put aside: the person hears it once. */
+  private tellTrouble(): void {
+    const text = this.pins?.takeTrouble();
+    if (text) this.notice("warning", text);
   }
 
   /** The start note, for an agent in a chat with a pin that shows its questions. */
@@ -2521,7 +2533,9 @@ export class Chat {
    */
   private pinTail(): { text: (before: string) => string; news: string[] } | null {
     if (!this.pins) return null;
+    if (this.pins.retry()) this.refreshPins();
     const v = this.pins.view();
+    if (v.rev < 0) return null; // its file can't be read
     const q = showsQuestions(this.opts.appHome) ? this.pins.forAgent((s) => this.isHere(s)) : { open: [], declined: [] };
     const told = [...this.unconfirmed.values(), ...this.unproven].flatMap((p) => (p.lost ? [] : p.news ?? []));
     q.declined = q.declined.filter((x) => !told.includes(x.id));
@@ -2648,7 +2662,8 @@ export class Chat {
         this.setTheme(a.colors, a.dark);
         return {};
       case "pins": {
-        this.requirePins();
+        const pins = this.requirePins();
+        if (!from.person) pins.ready();
         const v = this.pinsView()!;
         if (from.person) return v;
         this.requirePins().read(v.rev); // the agent read it: its write may start there
