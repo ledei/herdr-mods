@@ -358,6 +358,9 @@ export class PinCard {
         .child(div().text_size(14).font_semibold().child("Pinned"))
         .child(div().text_size(11.5).text_color(t.muted).child(`You and ${agent} both edit this. ${agent} reads it before each turn.`)))
       .child(this.segments(t, p))
+      // THE TRY: the chat card's own form, drawn a second time.
+      .children(this.v.dialog.form ? [v_flex().id("pins-try").gap(8).max_h(300).overflow_y_scroll()
+        .children(this.v.dialog.form.view(t, (k, v, cx) => this.v.answer(k, v, cx), null, "try", null, { inline: true, prefix: "pin-" }))] : [])
       .child(this.tab === "poster" ? this.posterPane(t, p, agent) : this.messagesPane(t, p, agent));
     const joined = tab.left(x - TAB_W + 1).top(tabTop).opacity(enter ? 0 : 1).transition("opacity", { duration: OPEN_MS, easing: "ease-out" });
     return [card, joined];

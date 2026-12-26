@@ -226,7 +226,7 @@ export class QuestionsForm {
 
   // `id`: the dialog's, so a new card's questions start scrolled to the top. `scroll`: the list's
   // ScrollHandle (null when rendered inline inside the timeline or before Herdr 0.1.15).
-  view(t, answer, c, id, scroll, { inline = false } = {}) {
+  view(t, answer, c, id, scroll, { inline = false, prefix = "" } = {}) {
     const qs = this.questions;
     const ready = this.answers() != null;
     const accent = t.accent ?? t.foreground;
@@ -249,7 +249,7 @@ export class QuestionsForm {
             .flex().items_center().justify_center().child(on ? icon("check", 10).text_color(accentFg) : div())
           : div().flex_none().w(15).h(15).rounded_full().border_1().border_color(on ? accent : inputCol)
             .flex().items_center().justify_center().child(on ? div().w(7).h(7).rounded_full().bg(accent) : div());
-        return h_flex().id(`dlg-q-${q.id}-${i}`).min_h(36).px(10).py(6).gap(10).items_center().rounded(10)
+        return h_flex().id(`${prefix}dlg-q-${q.id}-${i}`).min_h(36).px(10).py(6).gap(10).items_center().rounded(10)
           .border_1().border_color(active ? accent : on ? alpha(accent, 0.5) : alpha(t.background, 0))
           .bg(on ? raised : active ? alpha(raised, 0.72) : alpha(t.background, 0))
           .when(on, (e) => e.shadow_sm())
@@ -266,11 +266,11 @@ export class QuestionsForm {
         .child(h_flex().px(6).gap(8).items_center()
           .when(Boolean(q.header), (e) => e.child(div().flex_none().h(19).px(7).rounded(6).flex().items_center().text_size(10.5).font_medium()
             .text_color(current ? accent : t.dim).bg(alpha(current ? accent : t.muted, 0.14)).child(q.header)))
-          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(prose(`dlg-question-${q.id}`, q.question || " ", c?.openLink)))
+          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(prose(`${prefix}dlg-question-${q.id}`, q.question || " ", c?.openLink)))
           .when(q.multiSelect, (e) => e.child(div().text_size(11).text_color(t.dim).child("choose any"))))
         .child(v_flex().w_full().p(4).gap(4).rounded(14).bg(t.background)
           .children(optionRows)
-          .when(this.others.has(q.id), (e) => e.child(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
+          .when(this.others.has(q.id), (e) => e.child(div().id(`${prefix}dlg-other-${q.id}`).key_context("HerdrChatDialog")
             .on_action("herdrchat_dialog_enter", (_e, cx) => {
               const out = this.key("enter", { inOther: qi });
               if (out) answer("answers", out, cx);
@@ -283,19 +283,19 @@ export class QuestionsForm {
     const canAcceptAll = qs.length > 0 && qs.every((q) => (q.options?.length ?? 0) > 0);
     const footer = v_flex().flex_none().gap(6)
       .child(h_flex().w_full().gap(6)
-        .when(canAcceptAll, (e) => e.child(h_flex().id("dlg-yes-all").flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+        .when(canAcceptAll, (e) => e.child(h_flex().id(`${prefix}dlg-yes-all`).flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
           .border_1().border_color(alpha(border, 0.9)).bg(raised).text_color(t.foreground).text_size(13.5).font_medium()
           .hover((s) => s.bg(hover)).on_click((_e, cx) => { const a = this.acceptAll(); if (a) answer("answers", a, cx); })
           .child("Yes to all")))
-        .child(h_flex().id("dlg-submit").flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+        .child(h_flex().id(`${prefix}dlg-submit`).flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
           .border_1().border_color(ready ? solid : alpha(border, 0.7))
           .bg(ready ? solid : raised).text_color(ready ? solidFg : t.dim).text_size(13.5).font_semibold()
           .hover((s) => s.opacity(ready ? 0.9 : 1)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })
           .child("Submit")))
       .child(div().px(6).pb(2).text_size(11).text_color(t.dim).child(this.hint()));
     const list = inline
-      ? v_flex().id(`dlg-questions-${id}`).gap(SPACE.block).children(blocks)
-      : v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks);
+      ? v_flex().id(`${prefix}dlg-questions-${id}`).gap(SPACE.block).children(blocks)
+      : v_flex().id(`${prefix}dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks);
     return [list, footer];
   }
 }
