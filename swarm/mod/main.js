@@ -2569,7 +2569,7 @@ export default class SwarmStudio extends View {
     const hasText = (this.composerInput.value().trim().length > 0 || quotes.length > 0) && !this.busyAction;
     const notSent = this.notSent.get(st.swarmId), version = st.waits?.version ?? this.snapshot?.selected?.planNow?.version?.n;
     // What the message is about: the part, and its words as they were read.
-    const quoteEl = (q, i) => h_flex().id(`quote-${i}`).w_full().flex_none().pl(10).pr(4).py(5).gap(8).items_center().rounded(10).bg(hexAlpha(QUOTED, 0.12)).text_size(11.5)
+    const quoteEl = (q, i) => h_flex().id(`quote-${i}`).w_full().flex_none().pl(10).pr(4).py(5).gap(8).items_center().rounded(10).bg(hexAlpha(QUOTED, 0.12)).text_size(11.5).line_height("16px")
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().font_semibold().text_color(p.fg).child(q.head))
         .child(div().truncate().text_color(q.at ? p.soft : "#ffc9a3").child(q.at ? q.text.replace(/\s+/g, " ").trim() : version ? `Changed in version ${version}` : "Changed in the plan")))
