@@ -1582,7 +1582,7 @@ export default class SwarmStudio extends View {
   decide(st, cx, anyway = false, extra = {}) {
     const line = this.mayDecide(st);
     if (!line) return;
-    if (line.kind === "report") return this.closeQuest(st, "report", extra, cx, anyway);
+    if (line.kind === "report") return this.closeQuest(st.swarmId, extra, cx, { where: "report", anyway });
     if (!anyway && this.unsentIn(st)) {
       this.unsent = { of: `${st.swarmId}|${line.kind}` };
       cx.notify();
@@ -1865,9 +1865,9 @@ export default class SwarmStudio extends View {
    * Every button that closes comes here, and none closes over words of theirs that are not sent: `where` it was pressed ("report",
    * the line at the top, or "card") then asks, and its "without it" comes back with `anyway` and the same `extra`.
    */
-  closeQuest(st, where, extra, cx, anyway = false) {
+  closeQuest(swarmId, extra, cx, { where = "card", anyway = false } = {}) {
     if (this.busyAction) return;
-    const swarmId = st.swarmId, unsent = !anyway && this.unsentIn(st);
+    const unsent = !anyway && this.unsentIn({ ...this.viewState(), swarmId });
     this.unsent = unsent ? { of: `${swarmId}|${where}`, extra } : null;
     if (unsent) return cx.notify();
     this.runSwarmCall("swarm_kill", { swarm_id: swarmId, name: "all", ...extra }, "Wrap up", cx, (data) => {
@@ -1904,8 +1904,8 @@ export default class SwarmStudio extends View {
             .on_click((_e, cx) => { this.forgetNotClosed(st.swarmId); cx.notify(); }).child(svg("mods/swarm/assets/icons/close.svg").size(12).flex_none())))
         .child(div().id("not-closed-words").role("alert").accessibility_label(failed.text).text_size(11.5).text_color(p.fg).child(failed.text))
         .child(h_flex().gap(6).justify_end()
-          .child(this.pill("close-again", "Try again", true, p, (cx) => this.closeQuest(st, "card", {}, cx), { color: "#34d399" }))
-          .when(failed.noRecord !== false, (row) => row.child(this.pill("close-without-saving", "Close without saving", false, p, (cx) => this.closeQuest(st, "card", { withoutRecord: true }, cx))))));
+          .child(this.pill("close-again", "Try again", true, p, (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" }))
+          .when(failed.noRecord !== false, (row) => row.child(this.pill("close-without-saving", "Close without saving", false, p, (cx) => this.closeQuest(st.swarmId, { withoutRecord: true }, cx))))));
   }
 
   /** In place of the card whose button would close the quest over words of theirs that are not sent: `kind`, see unsentIn. */
@@ -1919,7 +1919,7 @@ export default class SwarmStudio extends View {
         .child(div().text_size(12.5).font_semibold().text_color(p.fg).child("Your message is not sent yet"))
         .child(div().role("alert").text_size(11.5).text_color(p.fg).child("Send it first, or the quest ends without it."))
         .child(h_flex().gap(6).justify_end()
-          .child(choice("close-anyway", "Close without it", false, (cx) => this.closeQuest(st, "card", this.unsent?.extra, cx, true)))
+          .child(choice("close-anyway", "Close without it", false, (cx) => this.closeQuest(st.swarmId, this.unsent?.extra, cx, { anyway: true })))
           .child(kind === "held" ? choice("close-back", "Put back", true, (cx) => this.putBack(st.swarmId, cx)) : choice("close-send", "Send it", true, (cx) => this.sendBoardPost(cx)))));
   }
 
@@ -2453,7 +2453,7 @@ export default class SwarmStudio extends View {
             .child(div().text_size(11.5).text_color(n.ok ? "#34d399" : "#fbbf24").child(n.state))))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
-              (cx) => this.closeQuest(st, "card", {}, cx), { color: "#34d399" })))));
+              (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" })))));
     }
     return cards;
   }
