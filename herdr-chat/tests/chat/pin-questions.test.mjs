@@ -869,3 +869,40 @@ test("pin questions: with this screen installed, an agent hears of `pin ask` and
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------- gaps bite.mjs showed
+
+test("pin questions: the card's count of dialogs leaves out only questions closed there", () => {
+  const v = chat([left("x"), q("a"), q("b")]);
+  v.store.state.dialogsPending = 2;
+  assert.equal(v.pendingDialogs(), 2, "two waiting, none closed");
+});
+
+test("pin questions: Change brings the person's own words back into the field", async () => {
+  const v = chat([left("b"), left("a", { state: "answered", delivery: "delivered", answer: { answers: { q0: "Red, please" } } })]);
+  open(v);
+  await press(v, "pins-change-a");
+  assert.equal(field(v, "a").value(), "Red, please");
+});
+
+test("pin questions: an older host's text card keeps its words through a redraw", () => {
+  const rec = { id: "d1", kind: "input", title: "Name?" };
+  const v = asked(rec);
+  v.set(null);
+  chatField(v, "v").type("half");
+  v.set(null);
+  assert.equal(chatField(v, "v").value(), "half");
+});
+
+test("pin questions: an editor's field takes several lines, an input's one", () => {
+  const pi = (id, kind) => left(id, { kind, questions: undefined, title: `${id}?` });
+  const v = chat([pi("in", "input"), pi("edit", "editor")]);
+  open(v);
+  assert.equal(field(v, "in", "v").constructor, FakeInput);
+  assert.equal(field(v, "edit", "v").constructor, FakeTextareaState);
+});
+
+test("pin questions: a card with one option says 1 chooses", () => {
+  const rec = q("a", { questions: [part("q0", "Go?", ["Yes"])] });
+  assert.match(textOf(inChat(asked(rec))), /1 chooses/);
+});
