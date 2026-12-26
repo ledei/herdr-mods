@@ -1573,6 +1573,7 @@ test('job: a chat that gives no answer at the first look after its turn is not s
     s.busy('build', false);
     await s.tick();
     assert.equal(s.ops.length, 0, 'a turn in between, and the time begins anew');
+    at += 60_000;
     s.jobs('build', [JOB]);
     await s.tick();
     at += 60 * 60_000;
