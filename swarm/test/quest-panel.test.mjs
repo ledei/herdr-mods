@@ -762,6 +762,8 @@ test("Main hall counts all side quests and says how many run from there, and non
   const tree = view.render(cx);
   assert.match(textOf(byId(tree, "side-tab-main")), /Main hall 2 side quests, 1 runs from here/);
   assert.equal(byId(tree, "side-tab-main").ops.accessibility_label[0], "Main hall, 2 side quests, 1 runs from here", "a screen reader hears the same");
+  const width = (pt) => { view.widthPt = pt; return byId(view.render(cx), "side-tab-main").ops.w?.[0]; };
+  assert.deepEqual([width(560), width(280)], [196, undefined], "its words are whole where the other tabs can spare the room");
 });
 
 test("somebody in a side quest without a house who needs you: Main hall says so, not the count", () => {

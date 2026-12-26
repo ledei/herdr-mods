@@ -1664,7 +1664,7 @@ export default class SwarmStudio extends View {
       .child(this.people || this.renderPeople());
     return v_flex().id("studio-stage-wrap").w_full().flex_1().min_h(0).bg("#0a0c12")
       .child(bar)
-      .children(sides.show ? [tabRow(sides, this.house, (id, cx) => { this.enterHouse(id); this.paint(cx); this.wakePanel?.(); })] : [])
+      .children(sides.show ? [tabRow(sides, this.house, (id, cx) => { this.enterHouse(id); this.paint(cx); this.wakePanel?.(); }, this.widthPt)] : [])
       .children(pause.line ? [pause.line] : [])
       .child(h_flex().w_full().flex_1().min_h(0).items_center().justify_center()
         .child(div().id("hall-scroll").w(stageW).h_full().max_h(hall.hallH).overflow_y_scroll().child(hallEl)));
