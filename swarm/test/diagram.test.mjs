@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { setup, running, standIns, planText, THREE_STEPS, TWO } from './fake/side-run.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { drawingOf, writeDrawing } from '../lib/diagram.mjs';
+import { layout } from '../lib/diagram/layout.mjs';
 import { swarmPaths } from '../lib/store.mjs';
 
 // ---- The data the board is drawn from ----
@@ -118,6 +119,17 @@ test('diagram: who has a box, and where, when a plan names only owners or a line
   assert.deepEqual([node(old, 'build').steps, node(old, 'build').members], [['1'], ['build-2']]); // only who is there is named
   assert.deepEqual([node(old, 'spare').col, node(old, '@step-2').steps], ['check', ['2']]); // a tester with nothing to test still checks
   assert.equal(old.zones[0].lead, null, 'a coordinator who builds has no second box as lead');
+  // Of a line's members, the one most in need of a look says how the line stands.
+  const two = drawnOf([['build'], []], { members: [{ name: 'build', role: 'builder', state: 'resting' }, { name: 'build-2', role: 'builder', state: 'working' }] });
+  assert.deepEqual([node(two, 'build').state, node(two, 'build').members], ['working', ['build', 'build-2']]);
+  // What a step waits for, in words: a run of numbers as a range, else each of them.
+  const words = (after) => {
+    const d = drawingOf({ planNow: { steps: [1, 2, 3, 4, 5].map((n) => ({ id: String(n), after: n === 5 ? after : [], builders: ['build'], testers: [] })), lines: { build: line('builder') }, waiting: [] }, steps: [1, 2, 3, 4, 5].map((n) => ({ id: String(n), owner: 'build', title: `s${n}` })) });
+    d.nodes.find((n) => n.key === 'build').steps = ['5'];
+    d.nodes.push({ key: '@step-1', kind: 'step', steps: ['1'] });
+    return layout(d, (text) => text.length * 7).edges.find((e) => e.mark).mark.text;
+  };
+  assert.deepEqual([words(['1', '2', '3']), words(['1', '2', '4']), words(['1', '2'])], ['AFTER 1 TO 3', 'AFTER 1, 2, 4', 'AFTER 1, 2']);
   // With that list, a step it leaves empty has no builder, whoever owns it.
   assert.deepEqual(drawnOf([[], ['build']]).steps.map((x) => x.builders), [[], ['build']]);
 });
@@ -448,6 +460,12 @@ test('diagram in Chrome: there is nothing to choose or send, and all that can be
   const can = await page.ev(`[...document.querySelectorAll('button, input, select, textarea, a, form, summary, [contenteditable], [tabindex], [role="button"]')].map((e) => e.matches('g[data-node]') ? 'box' : e.matches('input') ? e.type : e.tagName.toLowerCase())`);
   assert.deepEqual([...new Set(can)].sort(), ['box', 'button', 'checkbox']);
   assert.equal(can.filter((c) => c !== 'box').length, 5, 'four arrows to show or hide, and Show everything');
+  // What the words count is what the plan holds.
+  const said = await page.ev(`({ makers: document.querySelector('.models').textContent, two: document.querySelector('[data-detail="build-2"] dd').textContent, four: document.querySelector('[data-detail="build-4"] dd').textContent })`);
+  const planned = facts({ steps: 4, quests: 1 });
+  assert.equal(said.makers, `Claude, ${Object.keys(planned.planNow.lines).length + 1} agents`); // and the coordinator
+  assert.match(said.two, /Waits until step 1 is done\./);
+  assert.match(said.four, /Waits until steps 1, 2 and 3 are done\./);
   const silent = await page.ev(`[...document.querySelectorAll('g[data-node]')].filter((g) => {
     g.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     const row = document.querySelector('[data-detail].is-selected');
