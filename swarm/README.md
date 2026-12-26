@@ -9,7 +9,7 @@ Cross-provider Swarm orchestrator (`herdr-swarm` MCP server + CLI + `/quest` ski
 ```
 
 This installs:
-- `~/.config/herdr-app/bin/herdr-swarm` (MCP server + CLI wrapper) and every `lib/*.mjs` module it imports
+- `~/.config/herdr-app/bin/herdr-swarm` (MCP server + CLI wrapper), every `lib/*.mjs` module it imports and the folder `lib/diagram/`
 - `/quest` skill (`~/.agents/skills/quest/SKILL.md`, linked into `~/.claude/skills` and `~/.codex/skills`)
 - `herdr-swarm` stdio MCP registration in Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), and Antigravity (`~/.gemini/config/mcp_config.json`) via `handoff/bin/setup-agents.mjs`
 
@@ -76,6 +76,11 @@ lines:   { <name>: { role, provider, model, effort, by: plan | person | coordina
 waiting: [{ name, line, to: { provider, model, effort }, post, why?, at, reason: turn | paused | quota | job }]
 designReady: null | { title, board, canvas, picture, question }
 ```
+
+## The drawing of who does what
+`herdr-swarm diagram <swarm_id>` makes an Atelier canvas in `<quest folder>/drawing/` and prints where as JSON (`data.canvas`). Its one board plays when the canvas opens: a box for each line of the plan (side quests, steps, who builds, leads, checks and looks at all of it), the model and effort that count now, a switch that waits, and on a press how the agent stands and why it was chosen. It is something to read: nothing in it changes the quest.
+
+Once it exists it is made again after every tool call that can change the quest, after the person's approval, pause and posts, and when the tool carries out a waiting switch or wake. There is no timer. So what an agent did by itself can be old until the next of these or the next `diagram` call: a turn that ended ("Working now"), a question it asks, a chat that stopped. The board's runtime loads React from the web. The explore controller in it is from diagram-design (MIT, `lib/diagram/LICENSE`).
 
 ## Who goes on after a test result
 
@@ -186,6 +191,7 @@ After approval the coordinator runs to `swarm_report` without asking the person 
 ```sh
 herdr-swarm models
 herdr-swarm list
+herdr-swarm diagram <swarm_id>
 herdr-swarm status <swarm_id>
 herdr-swarm read <swarm_id> [since]
 herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]
