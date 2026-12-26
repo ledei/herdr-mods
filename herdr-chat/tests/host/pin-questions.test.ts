@@ -22,6 +22,7 @@ import { historyEvents as piHistory, PiAdapter } from "../../host/providers/pi/a
 import { describeSession } from "../../host/providers/pi/sessions.ts";
 import { Host, idle, ROOT, startHost } from "./harness.ts";
 import { FAKE_CLAUDE } from "../fake-claude/host.ts";
+import { codexHost, FAKE_CODEX } from "../fake-codex/host.ts";
 import { devinHost } from "../fake-devin/host.ts";
 import type { AdapterHost, Ask, AskAnswer, Prompt, ProviderAdapter, StartOptions } from "../../host/providers/types.ts";
 
@@ -1045,18 +1046,18 @@ test("pi: the first message carries the note out of sight, a command goes withou
 });
 
 test("the new screen comes in the middle of a conversation: the next message carries the note, once, and no bubble shows it (Pi, Devin)", async () => {
-  const pi = await startHost({ name: "pin-late-pi", speed: 5, env: { HERDR_APP_HOME: join(realpathSync(mkdtempSync(join(tmpdir(), "pin-late-"))), "home") } });
+  const pi = await startHost({ name: "pin-late-pi", speed: 5 });
   const devin = await devinHost({ name: "pin-late-devin" });
   const cases = [
-    { h: pi, home: pi.opts.env!.HERDR_APP_HOME!, sent: () => pi.piCommands().filter((x) => x.type === "prompt").map((x) => x.message), note: [`two\n\n${START_NOTE}`] },
-    { h: devin, home: join(devin.home, ".config", "herdr-app"), sent: () => devin.requests("session/prompt").flatMap((m) => m.params.prompt.map((b: any) => b.text)), note: ["two", `\n\n${START_NOTE}`] },
+    { h: pi, sent: () => pi.piCommands().filter((x) => x.type === "prompt").map((x) => x.message), note: [`two\n\n${START_NOTE}`] },
+    { h: devin, sent: () => devin.requests("session/prompt").flatMap((m) => m.params.prompt.map((b: any) => b.text)), note: ["two", `\n\n${START_NOTE}`] },
   ];
   try {
-    for (const { h, home, sent, note } of cases) {
+    for (const { h, sent, note } of cases) {
       const c = h.client;
       await c.waitFor(idle, 10_000);
       for (const [i, text] of ["one", "two", "three"].entries()) {
-        if (text === "two") install(home, NEW_SCREEN);
+        if (text === "two") install(join(h.dir, "app-home"), NEW_SCREEN);
         await c.req("send", { text });
         await c.waitFor(done(i + 1), 5000, `${h.opts.name}: ${text}`);
       }
@@ -1221,6 +1222,34 @@ test("codex: the note goes with the person's own instructions to every thread it
   assert.deepEqual(await given(() => a.newSession()), ["thread/start", undefined], "a screen that can't show questions");
   assert.deepEqual(await given(() => a.openThread(null, "<cp>")), ["thread/start", "<cp>"], "a chat without a pin: the checkpoint alone");
   assert.equal(a.answer("gone", { cancelled: true }), false);
+});
+
+test("codex on the real host: a conversation begun with an old screen has no note, the next one after the new screen has it", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pin-codex-")));
+  // The fake, which doesn't know config/read, behind one that answers it.
+  const agent = join(dir, "codex.mjs"), home = join(dir, "codex-home");
+  writeFileSync(agent, `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+const fake = spawn(process.execPath, [${JSON.stringify(FAKE_CODEX)}, ...process.argv.slice(2)], { stdio: ["pipe", "inherit", "inherit"] });
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "config/read") console.log(JSON.stringify({ id: m.id, result: { config: { developer_instructions: "Answer in Swedish." } } }));
+  else fake.stdin.write(line + "\\n");
+}).on("close", () => fake.stdin.end());
+fake.on("exit", (code) => process.exit(code ?? 0));
+`, { mode: 0o755 });
+  const h = await codexHost({ name: "pin-codex", dir, agent, env: { FAKE_CODEX_HOME: home, CODEX_HOME: home, FAKE_CODEX_LOG: join(dir, "codex-rpc.jsonl"), FAKE_CODEX_SPEED: "4" } });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    install(join(h.dir, "app-home"), NEW_SCREEN);
+    await c.req("new_session", {});
+    await c.waitFor(idle, 5000);
+    assert.deepEqual(h.requests("thread/start").map((m) => m.params.developerInstructions), [undefined, `Answer in Swedish.\n\n${START_NOTE}`]);
+  } finally {
+    await h.stop();
+  }
 });
 
 test("codex: a question it marks secret and a server's form are private, others are not", () => {

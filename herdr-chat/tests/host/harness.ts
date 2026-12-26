@@ -100,6 +100,7 @@ export class Host {
       env.FAKE_PI_SCENARIO = path;
     }
     if (this.opts.replay) env.FAKE_PI_REPLAY = join(FIXTURES, this.opts.replay);
+    env.HERDR_APP_HOME = join(this.dir, "app-home"); // never the app of whoever runs the tests
     Object.assign(env, this.opts.env ?? {});
     const p = this.opts.provider;
     const agent = p ? ["--provider", p, `--${p}`, this.opts.agent ?? p] : ["--pi", this.opts.pi ?? FAKE_PI];
