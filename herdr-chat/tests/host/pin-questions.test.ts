@@ -22,6 +22,7 @@ import { historyEvents as piHistory, PiAdapter } from "../../host/providers/pi/a
 import { describeSession } from "../../host/providers/pi/sessions.ts";
 import { Host, idle, ROOT, startHost } from "./harness.ts";
 import { FAKE_CLAUDE } from "../fake-claude/host.ts";
+import { devinHost } from "../fake-devin/host.ts";
 import type { AdapterHost, Ask, AskAnswer, Prompt, ProviderAdapter, StartOptions } from "../../host/providers/types.ts";
 
 /** The installed chat screen's mod.json, in the app home `home`: one that shows the pin's questions, and the one before it. */
@@ -1040,6 +1041,31 @@ test("pi: the first message carries the note out of sight, a command goes withou
     assert.equal(sent().at(-1), `again\n\n${START_NOTE}`, "a new session: once more");
   } finally {
     await h.stop();
+  }
+});
+
+test("the new screen comes in the middle of a conversation: the next message carries the note, once, and no bubble shows it (Pi, Devin)", async () => {
+  const pi = await startHost({ name: "pin-late-pi", speed: 5, env: { HERDR_APP_HOME: join(realpathSync(mkdtempSync(join(tmpdir(), "pin-late-"))), "home") } });
+  const devin = await devinHost({ name: "pin-late-devin" });
+  const cases = [
+    { h: pi, home: pi.opts.env!.HERDR_APP_HOME!, sent: () => pi.piCommands().filter((x) => x.type === "prompt").map((x) => x.message), note: [`two\n\n${START_NOTE}`] },
+    { h: devin, home: join(devin.home, ".config", "herdr-app"), sent: () => devin.requests("session/prompt").flatMap((m) => m.params.prompt.map((b: any) => b.text)), note: ["two", `\n\n${START_NOTE}`] },
+  ];
+  try {
+    for (const { h, home, sent, note } of cases) {
+      const c = h.client;
+      await c.waitFor(idle, 10_000);
+      for (const [i, text] of ["one", "two", "three"].entries()) {
+        if (text === "two") install(home, NEW_SCREEN);
+        await c.req("send", { text });
+        await c.waitFor(done(i + 1), 5000, `${h.opts.name}: ${text}`);
+      }
+      assert.deepEqual(sent(), ["one", ...note, "three"], h.opts.name);
+      assert.deepEqual(c.items.filter((i: any) => i.kind === "user").map((i: any) => i.text), ["one", "two", "three"], h.opts.name);
+    }
+  } finally {
+    await pi.stop();
+    await devin.stop();
   }
 });
 
