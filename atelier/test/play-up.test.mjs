@@ -311,4 +311,14 @@ test("the board you play moves up", { skip: noChrome, timeout: 400000 }, async (
     await v.click("#tb-tweaks");
     await until(() => v.ev(`getComputedStyle(document.getElementById("layer")).translate === "none"`), "closed: back down");
   });
+
+  await t.test("a launch with a board already under Tweaks' first row: the first lift is there without a glide", async (t) => {
+    const s = await serve(t, canvas(620)), b = await browser(t);
+    const file = path.join(s.dir, "canvas.json");
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), launch: { play: A } }));
+    await s.post("/__atelier/settings", { tweaksOpen: true });
+    const v = await b.open(s, { width: 600, before: NATIVE + `window.__lifts = []; new MutationObserver(() => { const l = document.getElementById("layer"); if (l?.style.translate) __lifts.push(l.style.transition); }).observe(document, { subtree: true, attributes: true, attributeFilter: ["style"] });` });
+    const lifts = await v.ev("__lifts");
+    assert.equal(lifts[0], "none", JSON.stringify(lifts.slice(0, 3)));
+  });
 });
