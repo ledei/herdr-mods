@@ -887,7 +887,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         assert.ok(findNode(refused, "approve-run"));
         clock += 1100;
         assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Plan 5")]]);
-        // A file that cannot be read shows no old text and approves what was proposed.
+        // A file that cannot be read shows no old text, and nobody can approve what they cannot read.
+        const pressed = () => { execCalls.length = 0; view.approvePlan(view.viewState(), cx); return [view.busyAction, ...execCalls.filter(([, a]) => a[0] === "approve")]; };
+        const unread = () => { const tree = view.render(cx); assert.equal(findNode(tree, "approve-run"), null); assert.equal(findNode(tree, "plan-again").children[0], "Try again"); assert.deepEqual(pressed(), [null]); };
         const { promise, reject } = Promise.withResolvers();
         globalThis.__testPlanText = promise;
         view.syncPlanFile(PLAN, cx);
@@ -895,8 +897,10 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         await wait();
         clock += 1100;
         assert.equal(view.planText, null);
-        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        unread();
         // Still unreadable, and another plan is proposed: that is an update too.
+        findNode(view.render(cx), "view-plan").handlers.click({}, cx); // looked at: the note about the change before is gone
+        view.viewMode = "studio";
         assert.equal(note(), null);
         waiting({ planSha: sha("proposed again") });
         const again = Promise.reject(new Error("not UTF-8"));
@@ -920,10 +924,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         waiting({ planSha: null });
         view.planPath = PLAN.planFile;
         view.planText = null; // it could not be read
-        execCalls.length = 0;
-        findNode(view.render(cx), "approve-run").handlers.click({}, cx);
-        await wait();
-        assert.deepEqual(execCalls.find(([, a]) => a[0] === "approve")[1], ["approve", "s-live"], "no sha known: neither the flag nor an empty value");
+        unread(); // also when no sha is known
         // While the plan is still loading Approve waits, in words too; loading always ends.
         const button = () => { const n = findNode(view.render(cx), "approve-run"); return [n.children[0], n.ops.accessibility_label[0]]; };
         const planBody = () => { view.viewMode = "plan"; const tree = view.render(cx); view.viewMode = "studio"; return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
@@ -951,14 +952,13 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         }
         start().reject(new Error("not UTF-8"));
         await wait();
-        assert.deepEqual(button(), READY, "a plan that cannot be shown can still be approved");
+        unread();
         assert.match(planBody(), /^\*Could not read/);
         const hung = start();
         view.syncPlanFile(PLAN, cx); // the next poll
         assert.deepEqual(button(), LOADING);
         hung.giveUp();
-        assert.deepEqual(button(), READY, "a read that hangs counts as failed");
-        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        unread(); // a read that hangs counts as failed
         hung.resolve("# Late but here");
         await wait();
         assert.deepEqual([planBody(), Boolean(note())], ["# Late but here", true], "it came after all: shown, with the note and the rest");

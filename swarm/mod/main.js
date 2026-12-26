@@ -431,6 +431,18 @@ export default class SwarmStudio extends View {
     return Boolean(path) && (this.planFor !== sel.swarmId || this.planPath !== path);
   }
 
+  /** The plan has a file, and it could not be read: nobody has seen this plan, so it can't be approved. */
+  planUnread() {
+    return this.planText == null && !this.planLoading() && Boolean(this.planFilePath(this.snapshot?.selected?.plan));
+  }
+
+  /** Reads the plan file again, as for a quest that has just come on screen: "Loading the plan" until it is there or gives up. */
+  retryPlan(cx) {
+    this.planFor = null;
+    this.syncPlanFile(this.snapshot?.selected?.plan, cx);
+    cx.notify();
+  }
+
   /**
    * The plan text on screen (null: none, or it cannot be read). When the plan of this quest changes while it waits for
    * approval, that shows by the button, which then rests for a second.
@@ -1347,13 +1359,13 @@ export default class SwarmStudio extends View {
 
   /**
    * Approval is CLI only: `herdr-swarm approve <id> --sha <sha256 of the plan text on screen>` (not `call`); the engine
-   * refuses when another plan was proposed since. It waits while the plan is loading; one that cannot be read leaves
-   * the sha of the plan that was proposed. One press at a time (busyAction), the error stays in the banner.
+   * refuses when another plan was proposed since. Only what the person could read is approved: not while the plan is
+   * loading, and not when it can't be read. One press at a time (busyAction), the error stays in the banner.
    */
   approvePlan(st, cx) {
-    if (this.busyAction || !st.awaitingApproval || this.planLoading() || this.approveRests()) return;
-    const plan = this.snapshot?.selected?.plan, shown = this.planText != null && this.planPath === this.planFilePath(plan);
-    const sha = shown ? createHash("sha256").update(this.planText).digest("hex") : plan?.council?.planSha;
+    if (this.busyAction || !st.awaitingApproval || this.planLoading() || this.planUnread() || this.approveRests()) return;
+    // No text here: a quest without a plan file, which the engine lets no plan wait for approval from (swarm_propose).
+    const sha = this.planText != null ? createHash("sha256").update(this.planText).digest("hex") : this.snapshot?.selected?.plan?.council?.planSha;
     this.approveError = null;
     this.planNote = false;
     this.runSwarmArgs(["approve", st.swarmId, ...(sha ? ["--sha", sha] : [])], "Approve plan", cx, () => notify({ title: "Plan approved", body: "The coordinator is starting the writers.", level: "success" }),
@@ -1363,19 +1375,22 @@ export default class SwarmStudio extends View {
   /** The plan waits at the Council: approve here, ask for changes in the message box. Shown in the Studio and the Plan tab. */
   renderApprovalBanner(st, p) {
     if (!st.awaitingApproval) { this.approveError = null; this.planNote = false; return null; }
-    const busy = this.busyAction === "Approve plan", loading = !busy && this.planLoading();
+    const busy = this.busyAction === "Approve plan", loading = !busy && this.planLoading(), unread = !busy && this.planUnread();
     const words = busy ? ["Approving…", "Approving"] : loading ? ["Loading the plan…", "Loading the plan"] : ["Approve and run", "Approve and run"];
-    const c = "#f5b86a";
+    const c = unread ? "#f87171" : "#f5b86a";
+    const [title, sub] = unread ? ["The plan can't be opened", "You can approve it when it shows here."]
+      : ["Plan ready for your approval", `Want something changed? Write it in the message box below and the ${st.smallJob ? "coordinator" : "Council"} will revise the plan.`];
     return v_flex().id("plan-approval").w_full().flex_none().px(10).py(7).gap(4)
       .bg(hexAlpha(c, 0.1)).border_b(1).border_color(hexAlpha(c, 0.4))
       .child(h_flex().w_full().gap(8).items_center()
         .child(div().w(6).h(6).rounded_full().flex_none().bg(c))
         .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().text_size(12).font_semibold().text_color(p.fg).child("Plan ready for your approval"))
-          .child(div().text_size(11).text_color(p.muted).child(`Want something changed? Write it in the message box below and the ${st.smallJob ? "coordinator" : "Council"} will revise the plan.`)))
+          .child(div().text_size(12).font_semibold().text_color(p.fg).child(title))
+          .child(div().text_size(11).text_color(p.muted).child(sub)))
         .when(this.planNote, (el) => el.child(div().id("plan-updated").flex_none().role("status").accessibility_label("The plan was updated")
           .text_size(11).font_semibold().text_color(p.fg).child("The plan was updated")))
-        .child(this.pill("approve-run", words[0], !busy && !loading && !this.approveRests(), p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })
+        .child(unread ? this.pill("plan-again", "Try again", true, p, (cx) => this.retryPlan(cx)).role("button").accessibility_label("Try again to open the plan")
+          : this.pill("approve-run", words[0], !busy && !loading && !this.approveRests(), p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })
           .role("button").accessibility_label(words[1])))
       .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").role("alert").accessibility_label(this.approveError || "").text_size(11).text_color("#f87171").child(this.approveError)));
   }
