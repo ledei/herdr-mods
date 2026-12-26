@@ -758,6 +758,14 @@ test("pin questions: a private answer typed on the card is in no debug dump", as
   assert.equal(chatField(v, "v").value(), "");
 });
 
+test("pin questions: the card in the chat never sends late, so no private answer goes into a message from there", async () => {
+  const v = asked(q("p", { kind: "input", questions: undefined, private: true }), { reply: (op) => (op === "pin_answer" ? { results: [{ question: "p", result: "too_late", why: "no longer waits" }] } : {}) });
+  chatField(v, "v").type("hunter2");
+  await hit(v, "dlg-submit");
+  await hit(v, "dlg-submit"); // after the too late
+  assert.deepEqual(sent(v), [{ question: "p", value: "hunter2" }, { question: "p", value: "hunter2" }]);
+});
+
 // ---------------------------------------------------------------- an answer edited back from the queue
 
 const one = (id, question) => left(id, { state: "answered", delivery: "undelivered", questions: [part("q0", question, ["Blue"])] });
