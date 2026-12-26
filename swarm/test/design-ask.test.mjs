@@ -211,9 +211,9 @@ test('yes: anywhere else it is unclear, and the refusal says what to ask for', (
 
 test('yes: a no is read as widely as before, and a later mention of a yes makes an earlier one unclear', () => {
   for (const text of ['#2 no', '#2 no, not yet', 'I think #2 no', '#2 nej, vänta']) assert.equal(answer([text]), false, text);
-  for (const later of ['#2 no, not yet', 'I will not say #2 yes until the button is blue']) {
+  for (const [later, what] of [['#2 no, not yet', /latest answer to #2 is #11: use that one/], ['I will not say #2 yes until the button is blue', /latest answer to #2 is #11, and it is unclear: ask them to write "#2 yes"/]]) {
     const posts = [...ASKED, { seq: 10, as_person: true, text: '#2 yes' }, { seq: 11, as_person: true, text: later }];
-    assert.throws(() => answeredQuestion({ answers: 2, person_post: 10 }, posts), /latest answer to #2 is #11/, later);
+    assert.throws(() => answeredQuestion({ answers: 2, person_post: 10 }, posts), what, later);
   }
   assert.equal(answer(['I will not say #2 yes yet', '#2 yes']), true, 'and a clear one after that counts');
 });
