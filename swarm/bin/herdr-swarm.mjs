@@ -9,7 +9,7 @@ import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { drawingOf, writeDrawing, drawingLock } from '../lib/diagram.mjs';
+import { drawingOf, tableOf, writeDrawing, drawingLock } from '../lib/diagram.mjs';
 import { addDesign, canvasRoot, designsSha, freezeDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, hasAnswered, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly, unseenBy } from '../lib/gate.mjs';
 import {
@@ -6278,7 +6278,15 @@ export function createServer({
     return withSwarmLock(appHome, drawingLock(id), () => drawNow(id, terminals), { waitMs: 2_000 });
   }
 
-  function drawNow(id, terminals) {
+  const drawNow = (id, terminals) => ({ canvas: writeDrawing(drawingDir(id), drawingNow(id, terminals)) });
+
+  /** For the panel: the drawing's rows. It says nothing of who is at work, so hc is not asked. A fault costs the table only. */
+  function tableNow(id, planNow) {
+    try { return tableOf(drawingNow(id, [], planNow)); } catch (e) { return { error: e.message }; }
+  }
+
+  /** What the drawing and the panel's table both say. */
+  function drawingNow(id, terminals, planNow = null) {
     const plan = readPlan(appHome, id);
     const { members = {}, coordinator } = readMembers(appHome, id) ?? {};
     const live = liveMapFrom(terminals);
@@ -6306,13 +6314,11 @@ export function createServer({
       if (terminals.length && !isLiveTerm(t)) return 'stopped'; // hc that says nothing stops nobody
       return asks(name, m) ? 'blocked' : 'resting';
     };
-    return {
-      canvas: writeDrawing(drawingDir(id), drawingOf({
-        planNow: planNowOf(id, plan, members), steps, lists, coordinator,
-        reasons: Object.fromEntries(Object.entries(draft.agents ?? {}).map(([name, line]) => [name, line.reason])),
-        members: Object.entries(members).filter(([, m]) => m).map(([name, m]) => ({ name, role: m.role, provider: m.provider, model: m.model, effort: m.effort, state: stateOf(name, m), ...(m.status === 'killed' ? { ended: true, step: m.step, brief: m.briefSeq ?? 0 } : {}) })),
-      })),
-    };
+    return drawingOf({
+      planNow: planNow ?? planNowOf(id, plan, members), steps, lists, coordinator,
+      reasons: Object.fromEntries(Object.entries(draft.agents ?? {}).map(([name, line]) => [name, line.reason])),
+      members: Object.entries(members).filter(([, m]) => m).map(([name, m]) => ({ name, role: m.role, provider: m.provider, model: m.model, effort: m.effort, state: stateOf(name, m), ...(m.status === 'killed' ? { ended: true, step: m.step, brief: m.briefSeq ?? 0 } : {}) })),
+    });
   }
 
   /** Makes the drawing anew, when somebody has asked for one. Nothing it hangs on may fail because of it. */
@@ -6437,6 +6443,7 @@ export function createServer({
           if (hallView) selected.hallView = hallView;
           mark('hall');
           selected.planNow = planNowOf(chosenId, plan, membersData.members);
+          selected.whoDoesWhat = tableNow(chosenId, selected.planNow);
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;

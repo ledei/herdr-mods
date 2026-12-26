@@ -1,5 +1,6 @@
 // Pure view-state derivation for the Lo-fi Quest Studio GPUI mod.
 // Zero GPUI/Herdr imports so every layout, wire, progress, and failover edge case is unit-tested in Node.
+import { onlyExplain } from "./chat-state.js";
 import { soundRecord, stepRows } from "./step-list.js";
 
 export const STAGE_W = 490;
@@ -938,8 +939,8 @@ export function waitsFor(selected) {
   return awaiting ? "plan" : selected.planNow?.designReady ? "design" : stage === "keep" ? "report" : null;
 }
 
-/** What the person wrote about the plan that waits. A yes to a question ("#3 yes") is no word about it. */
-const aboutPlan = (p, since) => (p.as_person || p.from === "user") && p.ts > since && !/^(?:@\S+\s+)*#\d+\s+(?:yes|no)\b/i.test(String(p.text ?? "").trim());
+/** What the person wrote about the plan that waits. A yes to a question ("#3 yes") is no word about it, nor is "Explain this". */
+const aboutPlan = (p, since) => (p.as_person || p.from === "user") && p.ts > since && !/^(?:@\S+\s+)*#\d+\s+(?:yes|no)\b/i.test(String(p.text ?? "").trim()) && !onlyExplain(String(p.text ?? "").trim());
 
 /** What the line about it needs: { kind, version, wrote, design, report, clean (what is left to merge: null while it can't be completed), ended (how the steps ended) }, or null. */
 function waitOf(selected, workers, progress, list) {
@@ -956,7 +957,7 @@ function waitOf(selected, workers, progress, list) {
 /**
  * The line about what waits for the person: { state, title, sub, bad, buttons }, the last button the one it is about. The
  * draw and the press both ask it, so a press means what was on the screen. `at`: is its document `open` on the Plan tab, is
- * that part `hidden`, words in the message box when they pressed (`unsent`), `busy`, `error` (what the last try said), and for a plan whether it is
+ * that part `hidden`, what was not sent when they pressed (`unsent`: "box", or "held" for words that could not be sent), `busy`, `error` (what the last try said), and for a plan whether it is
  * `loading`, `unread` or `changed`; `sent`: the yes to this design is on its way; `team`: who revises the plan.
  */
 export function waitWords(w, at) {
@@ -974,7 +975,7 @@ export function waitWords(w, at) {
   if (kind === "report" && w.clean === null) return line("working", ready, "An agent is still at work. You can complete the quest when it is done.", go({ off: true }));
   if (at.unsent) {
     const [verb, end] = { plan: ["Approve", "the plan is built"], design: ["Approve", "the design is approved"], report: ["Complete", "the quest ends"] }[kind];
-    return line("unsent", "Your message is not sent yet", `Send it first, or ${end} without it.`, { id: "wait-anyway", label: `${verb} without it`, plain: true, go: true }, { id: "wait-send", label: "Send it" });
+    return line("unsent", "Your message is not sent yet", `Send it first, or ${end} without it.`, { id: "wait-anyway", label: `${verb} without it`, plain: true, go: true }, at.unsent === "held" ? { id: "wait-back", label: "Put back" } : { id: "wait-send", label: "Send it" });
   }
   if (at.error) return bad("error", { plan: "The plan was not approved", design: "The design was not approved", report: "The quest was not completed" }[kind], at.error, at.unsaved && { id: "close-without-saving", label: "Complete without saving", plain: true }, go());
   if (kind === "plan" && at.changed) return line("changed", w.version ? `Version ${w.version} is here` : "The plan was updated", "The plan changed while you were reading it.", go());

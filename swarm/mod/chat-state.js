@@ -88,6 +88,22 @@ export function postText(raw, chip, names = []) {
   return named.includes(t) ? text : `@${t} ${text}`;
 }
 
+export const EXPLAIN = "Explain this"; // what is asked when no words are typed
+const MOST_QUOTED = 1500; // the coordinator has the plan: a long part is named and begun
+/**
+ * The post that asks about parts of the plan: [{ head, text }], and what the person typed. Words of the plan are never
+ * their answer to a question or a switch: each line begins with ">", and "#12 no" is parted, for a no counts anywhere.
+ */
+export function quoteText(quotes, typed) {
+  const told = ({ head, text }) => {
+    const lines = (text.length > MOST_QUOTED ? `${text.slice(0, MOST_QUOTED)} [...]` : text).split(/\r\n|[\r\n\u2028\u2029]/);
+    return [`About "${head}" in the plan:`, ...lines.map((l) => `> ${l}`.trimEnd())].join("\n").replace(/#(?=\d+(?:[\s:,.*]{1,5}(?:yes|no|ja|nej)(?![\p{L}\p{N}])|[\s:,.*]*$))/giu, "# ");
+  };
+  return [...quotes.map(told), typed || EXPLAIN].join("\n\n");
+}
+/** A post that only asks to have a part explained. */
+export const onlyExplain = (text) => /^About "[^]*" in the plan:\n> /.test(text) && text.endsWith(`\n\n${EXPLAIN}`);
+
 /** The speech bubble over an agent right now, or null: an errand in its talk phase, or a desk bubble (no walk possible). */
 export function bubbleOf(a) {
   if (a?.errand?.phase === "talk") return { label: `→ ${a.errand.label}`, text: clip(a.errand.text), pop: true };

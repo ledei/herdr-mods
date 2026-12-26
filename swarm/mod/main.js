@@ -4,7 +4,7 @@ import { createHash } from "crypto";
 import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
 import { renderTabs, tabCount } from "./tabs-view.js";
-import { pickerModel, withExistingSnapshots } from "./designs-view.js";
+import { findQuote, partsOf, pickerModel, quoteOf, sectionsOf, withExistingSnapshots } from "./designs-view.js";
 import * as base from "gpui-base";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
@@ -25,7 +25,7 @@ import { stepActors, poseOf, spriteRect, startErrand, sayAtDesk, errandBlocked, 
 import { newHearth, stepHearth, hearthPlacements } from "./hearth.js";
 import {
   hideChat, showChat, isHidden, stageHeight, stageHidden, setStageHeight, hideStage, stageFit, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
-  wakeTarget, chipFilter, postText, bubbleOf,
+  wakeTarget, chipFilter, postText, quoteText, EXPLAIN, bubbleOf,
 } from "./chat-state.js";
 
 const log = devlog("swarm");
@@ -41,6 +41,11 @@ const WATCH_RETRY_MS = 5000;
 const WATCH_EMPTY_MS = 1000;
 const HEAD_WIDE = 440; // from here on the head has room for the makers' signs and the words "Add agent"
 const NONE = "#00000000";
+const DOC_PT = 13; // the plan's and the report's text
+/** The size a heading's view is given, by its level: the kit draws # 27/15, ## 20/15 and ### 17/15 as large, and they are to be 15, 14 and 13. */
+const HEAD_PT = [null, 15 * 15 / 27, 14 * 15 / 20, 13 * 15 / 17];
+const QUOTED = "#76a8ff"; // the words that are asked about
+const TAB_MS = 1500; // how long the side panel may take to bring a tab to the front
 const PLAN_READ_MAX = 4000; // ms before a plan file that does not come counts as one that cannot be read
 // worktrees/ (big), logs/ and hall.json change all the time and say nothing the panel shows.
 const watchNoise = (p, dir) => {
@@ -72,6 +77,8 @@ const FRESH_MS = 90000; // a post older than this is no news, and the planning i
 // The parts of the PLAN button's bar, by the step's mark in the list.
 const STEP_COLORS = { done: "#34d399", now: "#60a5fa", rest: "#60a5fa", ask: "#fbbf24", off: "#fbbf24", stop: "#71717a" };
 const stepColor = (mark) => STEP_COLORS[mark] || "#2a3042";
+/** Two that could not be sent, as one. */
+const joined = (a, b) => (a ? { text: [a.text, b.text].filter(Boolean).join(" "), quotes: [...a.quotes, ...b.quotes] } : b);
 /** The window's height in points. */
 const windowHeight = () => { try { return globalThis.window.viewport_size().height / (settings()?.zoom || 1); } catch { return 800; } };
 function activeSpaceCwd() {
@@ -145,6 +152,14 @@ export default class SwarmStudio extends View {
     this.restDrawn = 0; // when a button that was drawn resting has rested: draw it again then
     this.answered = null; // the card that was answered: its buttons stay off until it is gone
     this.unsent = null; // "<quest>|<kind>": they pressed Approve or Complete over words that are not sent
+    this.quotes = new Map(); // by quest: the parts of the plan their next message is about (designs-view.js, quoteOf)
+    this.docParts = {}; // per document: its text cut in parts, kept until the text changes
+    this.marks = new Map(); // what is marked in the plan now, by the view that said it
+    this.markMenu = null; // { from, to, words, x, y }: the marked words, and where their two choices stand
+    this.stageAt = { x: 0, y: 0 }; // where the Plan tab begins in the window
+    this.askOpen = false;
+    this.drawing = null; // the quest whose drawing is being made
+    this.opening = null; // the canvas a tab is being found for
     this.designSent = null; // "<quest>|<question>": the yes to this design is on its way
     this.designError = null;
     this.planFor = this.planSeen = null; // the quest and the plan last shown
@@ -193,11 +208,11 @@ export default class SwarmStudio extends View {
     this.feedKey = "";
     this.lastWalk = Date.now();
 
-    this.notSent = new Map(); // by quest: words that could not be sent while the person wrote on
+    this.notSent = new Map(); // by quest: { text, quotes } that could not be sent while the person wrote on
     this.composerInput = InputState.new({ placeholder: "Message the team…" });
     this.composerInput.on("submit", (_e, cx) => {
       // Enter with the @ list open picks its first agent instead of posting.
-      const first = this.mentionQ != null ? mentionOptions(this.mentionQ, this.snapshotNodes())[0] : null;
+      const first = this.mentionQ != null && !this.quotesOf(this.viewState()).length ? mentionOptions(this.mentionQ, this.snapshotNodes())[0] : null;
       if (first) this.pickChip(first.name, cx); else this.sendBoardPost(cx);
     });
     // The Keep's write state follows the message box: you type, the Guildmaster's monitor shows it.
@@ -531,10 +546,58 @@ export default class SwarmStudio extends View {
     if (sel.plan.sideQuests) read("record", `${appHome()}/data/herdr-swarm/${id}/side-quests.json`, JSON.parse, () => null);
   }
 
-  /** Opens an approved design's live canvas in the Atelier panel of the tab in front (panel's own open command). */
-  openInAtelier(design) {
-    exec(`${appHome()}/bin/herdr-panel`, ["open", "atelier", "--active", "--canvas", design.canvas], { timeout: 8000 })
-      .catch((e) => { this.lastError = `Could not open Atelier: ${String(e?.message ?? e).split("\n")[0]}`; });
+  /**
+   * Shows a canvas in the Atelier panel: the tab of this space that has it, else a new one. A tab with another canvas is never
+   * taken over. shortcut: after a restart Atelier says what a tab shows once it has been looked at, so until then a second tab
+   * can come; let it say so for saved tabs when that gets in the way.
+   */
+  openCanvas(canvas, cx) {
+    if (this.opening === canvas) return;
+    this.opening = canvas;
+    cx.spawn(async (cx) => {
+      try {
+        const real = String((await exec("/bin/sh", ["-c", 'cd -- "$1" && pwd -P', "sh", canvas], { timeout: 8000 })).stdout ?? "").replace(/\n$/, "") || canvas;
+        const key = `atelier:${createHash("sha256").update(real.replace(/^\/System\/Volumes\/Data(?=\/)/, "")).digest("hex").slice(0, 12)}`; // as Atelier names a canvas
+        const active = () => shared("panel.active"), space = active()?.space, inFront = () => active()?.atelier ?? {};
+        const ask = async (req, done) => {
+          setShared("panel.ask", { ...req, at: this.askedAt = Math.max(Date.now(), (this.askedAt ?? 0) + 1) });
+          for (let ms = 0; ms < TAB_MS && !done(); ms += 100) await new Promise((r) => cx.timer.after(100, r));
+          return done();
+        };
+        const keys = shared("atelier.tabs")?.keys ?? {}, front = inFront();
+        const loading = front.openCanvas?.path === canvas && !keys[front.tab] ? [front.tab] : []; // opened a moment ago
+        // A tab of another space is not open here: picking it does nothing, and it does not come to the front.
+        for (const tab of [...loading, ...Object.keys(keys).filter((t) => keys[t] === key).sort((x, y) => (y === front.tab) - (x === front.tab))]) {
+          if (await ask({ op: "select", id: tab }, () => inFront().tab === tab)) return;
+          if (active()?.space !== space) return; // they went elsewhere meanwhile
+        }
+        await ask({ op: "new", id: "atelier", canvas }, () => inFront().openCanvas?.path === canvas);
+      } catch (e) {
+        this.lastError = `Could not open Atelier: ${String(e?.message ?? e).split("\n")[0]}`;
+        cx.notify();
+      } finally { this.opening = null; }
+    });
+  }
+
+  /** Makes the drawing of who does what and shows it. Beside everything else: Send and Approve go on working. */
+  openDiagram(st, cx) {
+    if (this.drawing) return;
+    this.drawing = st.swarmId;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.swarmBin(), ["diagram", st.swarmId], { timeout: 30000 });
+        let said = null;
+        try { said = JSON.parse(res.stdout); } catch {}
+        if (res.code !== 0 || !said?.data?.canvas) throw new Error(said?.error || res.stderr?.trim() || `exit ${res.code}`);
+        this.openCanvas(said.data.canvas, cx);
+      } catch (e) {
+        this.lastError = `Could not make the diagram: ${String(e?.message ?? e).split("\n")[0]}`;
+      } finally {
+        this.drawing = null;
+        cx.notify();
+      }
+    });
   }
 
   /** The system's Reduce motion setting (macOS), read once: the Hall's room life then stands still. */
@@ -1144,19 +1207,89 @@ export default class SwarmStudio extends View {
     cx.notify();
   }
 
-  sendBoardPost(cx) {
-    const raw = this.composerInput.value().trim();
-    const st = this.viewState();
-    if (!raw || st.empty || !st.canPost || this.busyAction) return; // something else runs: the words wait in the box
-    const text = postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name));
-    this.composerInput.set_value("");
-    // Not sent: back in the box. When they wrote on, or another quest is open now, the words wait above the box of their own quest.
+  /** Sends what is in the box, with the parts of the plan it is about. `only`: this part alone, to have it explained; the box stays as it is. */
+  sendBoardPost(cx, only = null) {
+    const st = this.viewState(), id = st.swarmId;
+    if (st.empty || !st.canPost || this.busyAction) return; // something else runs: the words wait in the box
+    const raw = only ? "" : this.composerInput.value().trim(), quotes = only ? [only] : this.quotesOf(st);
+    if (!raw && !quotes.length) return;
+    if (!only) { this.composerInput.set_value(""); this.quotes.delete(id); }
+    // Not sent: back in the box. When they wrote on, or picked another quest, it waits above the box of its own quest.
     const back = () => {
-      if (this.viewState().swarmId === st.swarmId && !this.composerInput.value().trim()) this.composerInput.set_value(raw);
-      else this.notSent.set(st.swarmId, [this.notSent.get(st.swarmId), raw].filter(Boolean).join(" "));
+      const here = this.viewState().swarmId === id && (!this.selectedSwarmId || this.selectedSwarmId === id);
+      if (here && !this.composerInput.value().trim() && !this.quotes.get(id)?.length) this.fillBox(id, { text: raw, quotes });
+      else this.notSent.set(id, joined(this.notSent.get(id), { text: raw, quotes }));
     };
-    if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx, null, back);
-    else this.runSwarmArgs(["post-person", st.swarmId, text], "Post", cx, null, back); // as the person: wakes the coordinator too
+    if (st.readOnly) this.runSwarmArgs(["post-native", id, postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name))], "Post", cx, null, back);
+    // About a part of the plan: named for the coordinator, so that no name in it, quoted or typed, wakes anybody else.
+    else if (quotes.length) this.runSwarmArgs(["post-person", id, "--to", "coordinator", quoteText(quotes, raw)], "Post", cx, null, back);
+    else this.runSwarmArgs(["post-person", id, postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name))], "Post", cx, null, back); // as the person: wakes the coordinator too
+  }
+
+  fillBox(id, { text, quotes }) {
+    if (text) this.composerInput.set_value(text);
+    if (quotes.length) this.quotes.set(id, quotes);
+  }
+
+  /** Their own press: what could not be sent stands in front of what is in the box now. */
+  putBack(id, cx) {
+    const held = this.notSent.get(id); // none on the second press of a double press
+    this.notSent.delete(id);
+    if (held) this.fillBox(id, joined(held, { text: this.composerInput.value(), quotes: this.quotes.get(id) ?? [] }));
+    this.composerInput.focus(); // the press took the keyboard from it
+    cx.notify();
+  }
+
+  /** What the person has written for this quest and nobody has got: "box", "held" (it could not be sent), or null. */
+  unsentIn(st) {
+    if (this.composerInput.value().trim() || this.quotesOf(st).length) return "box";
+    return this.notSent.has(st.swarmId) ? "held" : null;
+  }
+
+  // ---- Asking about a part of the plan ----
+
+  canAsk(st) { return Boolean(st.canPost && !st.readOnly); }
+  quotesOf(st) { return this.canAsk(st) ? this.quotes.get(st.swarmId) ?? [] : []; }
+
+  /** A document cut in parts (designs-view.js), once for each text. */
+  partsIn(id, text) {
+    if (this.docParts[id]?.text !== text) {
+      this.docParts[id] = { text, parts: partsOf(text) };
+      if (id === "plan-md") this.unmark(); // the places are of the old text
+    }
+    return this.docParts[id].parts;
+  }
+
+  unmark() { this.marks.clear(); this.markMenu = null; }
+
+  /** The kit says what is marked in one view, the one that begins at `at`; a marking over several is said by each. null: nothing any more. */
+  marked(at, s, cx) {
+    if (s?.range && s.text?.trim()) this.marks.set(at, { from: at + s.range.start, to: at + s.range.end, words: s.text });
+    else this.marks.delete(at);
+    const all = [...this.marks.values()].sort((a, b) => a.from - b.from), zoom = settings()?.zoom || 1;
+    if (!all.length) { if (!this.menuDown) this.markMenu = null; } // a press on the menu may end the marking before it counts
+    else {
+      const where = s?.position ? { x: s.position.x / zoom - this.stageAt.x, y: s.position.y / zoom - this.stageAt.y } : this.markMenu ?? { x: 0, y: 60 };
+      this.markMenu = { from: all[0].from, to: all.at(-1).to, words: all.map((m) => m.words).join("\n"), x: where.x, y: where.y };
+    }
+    cx.notify();
+  }
+
+  /** Puts a part of the plan above the message box. */
+  addQuote(st, quote, cx) {
+    const now = this.quotesOf(st);
+    if (!now.some((q) => q.src === quote.src && q.head === quote.head)) this.quotes.set(st.swarmId, [...now, quote]);
+    this.composerInput.focus();
+    cx.notify();
+  }
+
+  /** The quotes of this quest, each with where it stands in the plan now (`at`, null: its words changed); looked for once for each text. */
+  quotesNow(st) {
+    const quotes = this.quotesOf(st), doc = this.docParts["plan-md"], was = this.placed;
+    if (was?.quotes === quotes && was.text === doc?.text) return was.list;
+    const list = quotes.map((q) => ({ ...q, at: doc ? findQuote(doc.text, doc.parts, q) : null }));
+    this.placed = { quotes, text: doc?.text, list };
+    return list;
   }
 
   submitSpawn(cx) {
@@ -1401,8 +1534,12 @@ export default class SwarmStudio extends View {
   /** Which document is open on the Plan tab: "plan", "design" or "report" for the one that waits, or an approved design's slug. The one that waits is first. */
   openDoc(st) {
     if (this.designSel === "#plan") return "plan";
+    if (this.designSel === "#who" && this.whoRows()) return "who";
     return this.designSel && this.designs.some((d) => d.slug === this.designSel) ? this.designSel : st.waits?.kind ?? "plan";
   }
+
+  /** The engine's table of who does what: { rows } or { error }. None for a quest that is only read here, or from an older engine. */
+  whoRows() { return this.snapshot?.selected?.whoDoesWhat ?? null; }
 
   /** The line about what waits for the person, and `face`: what a press on its buttons would do now, as text. Null when nothing waits. */
   waitNow(st) {
@@ -1415,19 +1552,19 @@ export default class SwarmStudio extends View {
       open: there && !hidden, hidden, team: st.smallJob ? "coordinator" : "Council",
       busy: this.busyAction === { plan: "Approve plan", design: "Approve design", report: "Wrap up" }[w.kind], error: said, unsaved: Boolean(failed) && failed.noRecord !== false,
       loading: this.planLoading(), unread: this.planUnread(), changed: this.planNote, sent: w.kind === "design" && this.designSent === `${id}|${w.design.question}`,
-      unsent: this.unsent === `${id}|${w.kind}` && this.composerInput.value().trim().length > 0,
+      unsent: this.unsent === `${id}|${w.kind}` && this.unsentIn(st),
     });
     return { ...words, kind: w.kind, face: words.buttons.length ? [w.kind, id, words.state, said ?? "", w.kind === "plan" ? this.planSeen : w.design?.question ?? ""].join("|") : null };
   }
 
   /**
    * A press on the line's button that decides. Nothing while it rests or means something else than what was drawn, and not
-   * over words in the message box that are not sent (`anyway`: they chose that). One press at a time (busyAction).
+   * over words of theirs that are not sent (`anyway`: they chose that). One press at a time (busyAction).
    */
   decide(st, cx, anyway = false) {
     const line = this.mayDecide(st);
     if (!line) return;
-    if (!anyway && this.composerInput.value().trim()) {
+    if (!anyway && this.unsentIn(st)) {
       this.unsent = `${st.swarmId}|${line.kind}`;
       cx.notify();
       return;
@@ -1485,14 +1622,14 @@ export default class SwarmStudio extends View {
   /** What waits for the person: a plan, a design or the report, on every tab. Only where it can be read is there a button that decides. */
   renderWaiting(st, p) {
     if (!st.awaitingApproval) { if (this.approveError?.of === st.swarmId) this.approveError = null; this.planNote = false; }
-    if (this.unsent && !this.composerInput.value().trim()) this.unsent = null;
+    if (this.unsent && !this.unsentIn(st)) this.unsent = null;
     const line = this.waitNow(st);
     if (!line) return null;
     const look = line.state === "look";
     if (!look) this.nextFaces.wait = line.face;
     const resting = !look && rests(this.onScreen.wait, line.face, Date.now());
     const press = { "wait-look": (cx) => this.openWaiting(cx), "plan-again": (cx) => this.retryPlan(cx), "wait-anyway": (cx) => this.decide(st, cx, true),
-      "wait-send": (cx) => { if (this.mayDecide(st)) this.sendBoardPost(cx); },
+      "wait-send": (cx) => { if (this.mayDecide(st)) this.sendBoardPost(cx); }, "wait-back": (cx) => this.putBack(st.swarmId, cx),
       "close-without-saving": (cx) => { if (this.mayDecide(st)) this.closeQuest(st.swarmId, { withoutRecord: true }, cx); } };
     // A new plan says so in every state: as the title, or under it.
     const news = (el, words) => el.id("plan-updated").role("status").accessibility_label(words), inTitle = line.state === "changed", below = this.planNote && !inTitle;
@@ -1748,14 +1885,14 @@ export default class SwarmStudio extends View {
   }
 
   /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
-  renderDocPicker(st, p, model, waits) {
+  renderDocPicker(st, p, model, waits, asks) {
     const cur = model.current;
     const bar = (ch) => div().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(ch);
     const file = (c) => div().flex_none().text_size(12).text_color(c).child("\u25a4");
     const trigger = h_flex().id("doc-picker").h(28).pl(9).pr(10).gap(7).items_center().rounded(9).cursor_pointer()
       .bg(this.docMenuOpen ? hexAlpha(p.accent, 0.1) : p.surface).border_1().border_color(this.docMenuOpen ? hexAlpha(p.accent, 0.55) : p.border)
       .text_size(12.5).font_medium().text_color(p.fg).hover((h) => h.bg(p.raised))
-      .child(file(p.muted)).child(div().max_w(180).truncate().child(cur.kind === "plan" ? "Plan" : cur.kind === "report" ? "Report" : cur.name))
+      .child(file(p.muted)).child(div().max_w(180).truncate().child({ plan: "Plan", report: "Report", who: "Who does what" }[cur.kind] ?? cur.name))
       .child(div().text_size(10).text_color(p.dim).child(this.docMenuOpen ? "\u25b4" : "\u25be"));
     const pickDoc = (slug) => (cx) => { this.designSel = slug; this.docMenuOpen = false; cx.notify(); };
     const item = (id, active, icon, title, sub, right, onClick) =>
@@ -1778,6 +1915,8 @@ export default class SwarmStudio extends View {
       .child(sec("Plan"))
       .child(item("doc-plan", cur.kind === "plan", box(file(p.muted)), "Plan", `${model.planName}${model.planUpdated ? ` \u00b7 updated ${model.planUpdated}` : ""}`,
         div().text_size(12).text_color(p.accent).child(cur.kind === "plan" ? "\u2713" : ""), pickDoc(waits ? "#plan" : null)))
+      .when(Boolean(this.whoRows()), (el) => el.child(item("doc-who", cur.kind === "who", box(file(p.muted)), "Who does what", "Which agent does each step",
+        div().text_size(12).text_color(p.accent).child(cur.kind === "who" ? "\u2713" : ""), pickDoc("#who"))))
       .when(model.designs.length > 0, (el) => el
         .child(div().h(1).mx(4).my(4).bg(p.border))
         .child(sec(model.designs.some((d) => d.late) ? "Designs" : "Approved designs"))
@@ -1790,7 +1929,87 @@ export default class SwarmStudio extends View {
       .trigger(trigger).content(menu);
     return h_flex().w_full().flex_none().h(44).px(14).gap(8).items_center()
       .child(div().flex_none().child(picker))
-      .child(h_flex().flex_1().min_w(0).justify_end().child(bar(model.summary)));
+      .child(h_flex().flex_1().min_w(0).justify_end().child(bar(this.widthPt < HEAD_WIDE && (asks.length || cur.kind === "who") ? "" : model.summary)))
+      .children(asks.length ? [this.renderAskAbout(st, p, asks)] : [])
+      .children(cur.kind === "who" ? [quietButton({ div }, "open-diagram", base.Button.new("open-diagram").tab_index(0).accessibility_label("Show the diagram").h(28).px(6).flex().items_center().rounded(8)
+        .border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(12).font_medium().text_color(p.muted).opacity(this.drawing ? 0.45 : 1)
+        .hover((h) => h.bg(p.raised).text_color(p.fg)).child(this.drawing ? "Drawing…" : "Diagram"), (cx) => this.openDiagram(st, cx)).flex_none()] : []);
+  }
+
+  /** "Ask about": the parts of the plan as a list, for who cannot or will not mark words. */
+  renderAskAbout(st, p, asks) {
+    const trigger = h_flex().id("ask-about").h(28).px(6).gap(5).items_center().rounded(8).cursor_pointer().text_size(12).font_medium().text_color(p.muted)
+      .hover((h) => h.bg(p.raised).text_color(p.fg)).child("Ask about").child(div().text_size(10).child(this.askOpen ? "\u25b4" : "\u25be"));
+    const { text, parts } = this.docParts["plan-md"];
+    const menu = v_flex().id("ask-menu").w(230).max_h(300).overflow_y_scroll().p(4).rounded(10).bg(p.surface).border_1().border_color(p.border).shadow_lg()
+      .children(asks.map((s, i) => div().id(`ask-about-${i}`).w_full().h(30).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12).text_color(p.fg).hover((h) => h.bg(p.raised))
+        .on_click((_e, cx) => { this.askOpen = false; this.addQuote(st, quoteOf(text, parts, s), cx); })
+        .child(div().min_w(0).truncate().child(s.head))));
+    return div().flex_none().child(Popover.new("ask-popover").anchor("top_right").open(this.askOpen)
+      .on_open_change((open, cx) => { this.askOpen = open; this.markMenu = null; cx.notify(); }).trigger(trigger).content(menu));
+  }
+
+  /** The two choices for the marked words, near where the marking ended and inside the tab. */
+  renderMarkMenu(st, p) {
+    const m = this.markMenu, { text, parts } = this.docParts["plan-md"] ?? {};
+    if (!m || !parts || !this.canAsk(st)) return [];
+    const room = this.stagePt || stageHeight(this.chatBoxes), x = Math.max(8, Math.min(this.widthPt - 230, m.x - 20)), y = m.y + 52 < room ? m.y + 14 : m.y - 52;
+    const choice = (id, label, off, press) => div().id(id).h(28).px(10).flex().items_center().rounded(6).text_size(12).font_medium().text_color(p.fg).opacity(off ? 0.45 : 1)
+      .when(!off, (el) => el.cursor_pointer().hover((h) => h.bg(p.raised)))
+      .on_click((_e, cx) => {
+        this.menuDown = false;
+        if (off) return;
+        this.markMenu = null;
+        press(quoteOf(text, parts, m), cx);
+        cx.notify();
+      }).child(label);
+    return [h_flex().id("mark-menu").absolute().left(x).top(Math.max(4, y)).gap(2).p(4).rounded(10).bg(p.surface).border_1().border_color(p.edge).shadow_lg()
+      .on_mouse_down("left", (_e, cx) => { this.menuDown = true; cx.stop_propagation?.(); })
+      .child(choice("mark-explain", EXPLAIN, Boolean(this.busyAction), (q, cx) => this.sendBoardPost(cx, q)))
+      .child(choice("mark-add", "Add to message", false, (q, cx) => this.addQuote(st, q, cx)))];
+  }
+
+  /**
+   * The plan or the report in small text: a view for each part, since the kit draws a view in one size. `st`: words in it can be
+   * asked about, on a Herdr that tells what is marked.
+   */
+  renderDoc(id, text, p, st = null) {
+    const lit = st ? this.quotesNow(st).flatMap((q) => (q.at ? [q.at] : [])) : [];
+    return v_flex().id(id).w_full().pt(2).pb(20).text_size(DOC_PT).line_height(1.55).text_color(hexAlpha(p.fg, 0.86))
+      .children(this.partsIn(id, text).filter((part) => part.text.trim()).map((part, i) => {
+        let view = TextView.markdown(`${id}-${part.at}`, part.text).selectable();
+        if (st && typeof view.on_selection_change === "function") view = view.on_selection_change((s, cx) => this.marked(part.at, s, cx));
+        const end = part.at + part.text.length;
+        if (typeof view.highlight_range === "function") for (const q of lit) if (q.from < end && q.to > part.at) view = view.highlight_range(Math.max(q.from, part.at) - part.at, Math.min(q.to, end) - part.at, hexAlpha(QUOTED, 0.24));
+        if (!part.level) return div().w_full().pb(8).child(view);
+        return div().w_full().text_size(HEAD_PT[part.level] ?? DOC_PT).font_semibold().text_color(p.fg).pt(i ? (part.level < 3 ? 14 : 12) - 8 : 0).pb(part.level < 3 ? 4 : 2).child(view);
+      }));
+  }
+
+  /** Who builds and who checks each step, from the engine: the same facts and words as the drawing. */
+  renderWho(p) {
+    const { rows = [], error } = this.whoRows();
+    const say = (words) => div().px(14).text_size(12).text_color(p.soft).child(words);
+    if (error) return div().id("who-table").child(say(`The plan could not be read now: ${error}`).role("alert").text_color(p.bad));
+    if (!rows.length) return div().id("who-table").child(say("The plan doesn't say who does what yet."));
+    const cell = (c) => v_flex().w_full().min_w(0).id(`who-${c.names.join("-")}`).accessibility_label(`${c.names.map((n) => `@${n}`).join(", ")}: ${providerMeta(c.maker).label}, ${c.model}${c.effort ? `, ${c.effort}` : ""}`)
+      .child(h_flex().w_full().gap(4).items_start()
+        .child(image(`mods/swarm/assets/icons/${providerMeta(c.maker).id}.svg`).size(14).mt(1).flex_none())
+        .child(div().flex_1().min_w(0).font_medium().text_color(p.fg).child(c.model)))
+      .children(c.effort ? [div().pl(18).text_size(11.5).text_color(p.soft).child(c.effort)] : []);
+    const side = (cells) => v_flex().w(75).flex_none().gap(6).children(cells.length ? cells.map(cell) : [div().text_color(p.soft).child("\u2013")]);
+    const line = (id) => h_flex().id(id).w_full().gap(8).items_start();
+    // A switch that waits is a whole sentence: it stands under its row, with the column it is about.
+    const waits = (r) => [["Builds it", r.builds], ["Checks it", r.checks]].flatMap(([column, cells]) => cells.flatMap((c) => c.waits.map((w) => h_flex().w_full().pl(18).pt(3).gap(8).items_start().text_size(11.5)
+      .child(div().flex_none().text_color(p.muted).child(column)).child(div().flex_1().min_w(0).text_color("#ffc9a3").child(w)))));
+    return v_flex().id("who-table").w_full().px(14).pt(2).pb(18).text_size(12).line_height("17px")
+      .child(div().pb(8).text_color(p.soft).child("Which agent does each step, its model, and how hard it thinks."))
+      .child(line("who-head").pt(4).pb(6).border_b(1).border_color(p.edge).text_size(11.5).text_color(p.soft).child(div().flex_1().min_w(0).child("Step")).children(["Builds it", "Checks it"].map((t) => div().w(75).flex_none().child(t))))
+      .children(rows.map((r, i) => (r.group
+        ? div().id(`who-group-${i}`).pt(12).pb(2).text_size(11.5).font_medium().text_color(p.soft).child(r.group)
+        : v_flex().id(`who-row-${i}`).w_full().py(7).border_b(1).border_color(p.border).child(line(`who-line-${i}`)
+          .child(h_flex().flex_1().min_w(0).items_start().children(r.id === null ? [] : [div().w(18).flex_none().text_color(p.muted).child(r.id)]).child(div().flex_1().min_w(0).text_color(p.fg).child(r.name)))
+          .child(side(r.builds)).child(side(r.checks))).children(waits(r)))));
   }
 
   /** A design in the stage, approved or asked about: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
@@ -1801,10 +2020,13 @@ export default class SwarmStudio extends View {
       : div().id("design-placeholder").w_full().h(160).flex().items_center().justify_center().text_size(12).text_color(p.muted).child("No snapshot saved for this design");
     return v_flex().id("design-doc").w_full().gap(10)
       .child(div().mx(14).rounded(10).overflow_hidden().bg(p.bg).border_1().border_color(p.border).child(preview))
-      .child(h_flex().px(14).gap(8).items_center()
-        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha(sign, 0.12)).text_size(10.5).font_semibold().text_color(sign).child(cur.badge))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(cur.waits ? d.board.replace(/\.dc\.html$/, "") : `${d.board.replace(/\.dc\.html$/, "")} \u00b7 version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`))
-        .child(this.pill("open-atelier", "Open in Atelier", false, p, () => this.openInAtelier(d), { small: true })));
+      .child(h_flex().px(14).gap_x(8).gap_y(6).flex_wrap().items_center()
+        .child(div().h(20).flex_none().px(7).flex().items_center().rounded_full().bg(hexAlpha(sign, 0.12)).text_size(10.5).font_semibold().text_color(sign).child(cur.badge))
+        .children(cur.waits ? [] : [div().flex_none().text_size(11.5).text_color(p.dim).child(`version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`)])
+        // A canvas can hold many boards: which one this is stands beside the button at every width, on a line of its own when it is narrow.
+        .child(h_flex().id("design-open").flex_1().flex_basis(230).min_w(0).gap(8).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.fg).child(d.board.replace(/\.dc\.html$/, "")))
+          .child(this.pill("open-atelier", "Open in Atelier", false, p, (cx) => this.openCanvas(d.canvas, cx), { small: true }).flex_none())));
   }
 
   /** Studio, Plan or Tabs at the height of the line. It gives way before the chat when the panel is low, and has all the space without it. */
@@ -1857,8 +2079,9 @@ export default class SwarmStudio extends View {
   renderPlanStage(st, p) {
     const brief = this.planText == null ? planBriefMarkdown(st.goal, st.tasks) : "";
     const note = this.planPath && this.planText == null ? `*Could not read ${this.planPath}${brief ? "; showing the quest brief" : ""}.*\n\n` : "";
-    const body = this.planLoading() ? div().id("plan-loading").text_size(12).text_color(p.muted).child("Loading the plan…") : this.planText != null || note || brief
-      ? TextView.markdown("plan-md", this.planText ?? note + brief).selectable()
+    const text = this.planLoading() ? null : this.planText ?? ((note + brief) || null);
+    const body = this.planLoading() ? div().id("plan-loading").text_size(12).text_color(p.muted).child("Loading the plan…") : text !== null
+      ? this.renderDoc("plan-md", text, p, this.canAsk(st) ? st : null)
       : div().id("plan-empty").text_size(12).text_color(p.muted).child("No plan yet.");
     const planName = this.planPath ? this.planPath.split("/").pop() : "plan.md";
     const model = pickerModel({ planName, designs: this.designs, dir: `data/herdr-swarm/${st.swarmId}`, selected: this.designSel });
@@ -1867,12 +2090,22 @@ export default class SwarmStudio extends View {
       const d = waits.design, home = `${appHome()}/`; // a picture is found from the app's folder
       model.current = d ? { kind: "design", waits: true, name: d.title, design: d, preview: d.picture ? (d.picture.startsWith(home) ? d.picture.slice(home.length) : d.picture) : null, badge: "Waits for you" } : { kind: "report", waits: true };
     }
-    const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16)
-      .child(model.current.kind !== "report" ? body : waits.report != null ? TextView.markdown("report-md", waits.report).selectable() : div().id("report-far").text_size(12).text_color(p.muted).child("The report is further up in the chat."));
+    if (open === "who") model.current = { kind: "who" };
+    const plan = model.current.kind === "plan";
+    if (!plan) this.markMenu = null;
+    const asks = plan && text !== null && this.canAsk(st) ? sectionsOf(text, this.partsIn("plan-md", text)) : [];
+    const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : model.current.kind === "who" ? this.renderWho(p) : div().px(16)
+      .child(model.current.kind !== "report" ? body : waits.report != null ? this.renderDoc("report-md", waits.report, p) : div().id("report-far").text_size(12).text_color(p.muted).child("The report is further up in the chat."));
     return v_flex().id("plan-stage-wrap").w_full().flex_1().min_h(0).bg("#0c0e14")
-      .child(this.renderDocPicker(st, p, model, waits))
+      .on_window_mouse_up("left", (e) => { // before the kit says what was marked: it knows places in the window only
+        const zoom = settings()?.zoom || 1, at = e.local_position;
+        if (at) this.stageAt = { x: (e.position.x - at.x) / zoom, y: (e.position.y - at.y) / zoom };
+      })
+      .on_key_down((e, cx) => { if (e.key === "escape" && this.markMenu) { this.markMenu = null; cx.notify(); } })
+      .child(this.renderDocPicker(st, p, model, waits, asks))
       .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4)
-        .on_scroll_wheel((_e, cx) => { if (this.planNote) { this.planNote = false; cx.notify(); } }).child(content));
+        .on_scroll_wheel((_e, cx) => { if (this.planNote || this.markMenu) { this.planNote = false; this.markMenu = null; cx.notify(); } }).child(content))
+      .children(this.renderMarkMenu(st, p));
   }
 
   /** The button for an action of the step list (bar, pause or side quest). */
@@ -2298,11 +2531,11 @@ export default class SwarmStudio extends View {
         ? image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(14).flex_none()
         : svg("mods/swarm/swarm.svg").size(14).flex_none().text_color(p.muted);
     };
-    const chip = this.liveChip(st);
+    const chip = this.liveChip(st), quotes = this.quotesNow(st);
     const target = wakeTarget(chip);
     const tint = nodeOf(chip)?.providerMeta.color || p.accent;
     // Typing @ opens the agent list (name, provider, @all); a pick becomes the chip.
-    const options = this.mentionQ != null ? mentionOptions(this.mentionQ, st.allNodes) : [];
+    const options = this.mentionQ != null && !quotes.length ? mentionOptions(this.mentionQ, st.allNodes) : [];
     const mentionList = options.length
       ? v_flex().id("mention-list").w_full().p(4).gap(1).rounded(10).bg(p.surface).border_1().border_color(p.border).shadow_lg()
           .child(div().px(8).pt(4).pb(2).text_size(10.5).text_color(p.dim).child("Mention to send and filter"))
@@ -2313,7 +2546,7 @@ export default class SwarmStudio extends View {
             .child(div().flex_1().min_w(0).truncate().child(o.label))
             .child(div().text_size(10.5).text_color(p.dim).child(o.sub))))
       : null;
-    const chipEl = chip
+    const chipEl = chip && !quotes.length // about a part of the plan it goes to the coordinator, whoever was chosen
       ? h_flex().id("comp-chip").h(22).pl(8).pr(5).gap(5).items_center().rounded(11).cursor_pointer()
           .bg(hexAlpha(tint, 0.14)).border_1().border_color(hexAlpha(tint, 0.4)).text_size(11.5).font_medium().text_color(tint)
           .hover((h) => h.bg(hexAlpha(tint, 0.24)))
@@ -2333,15 +2566,16 @@ export default class SwarmStudio extends View {
     const newest = hidden ? st.posts[st.posts.length - 1] : null;
     const preview = previewOf(newest);
     const newestNode = newest ? nodeOf(newest.from) : null;
-    const hasText = this.composerInput.value().trim().length > 0 && !this.busyAction;
-    const notSent = this.notSent.get(st.swarmId);
-    const putBack = (cx) => {
-      const words = this.notSent.get(st.swarmId); // none on the second press of a double press
-      this.notSent.delete(st.swarmId);
-      if (words) this.composerInput.set_value([words, this.composerInput.value()].filter(Boolean).join(" "));
-      this.composerInput.focus(); // the press took the keyboard from it
-      cx.notify();
-    };
+    const hasText = (this.composerInput.value().trim().length > 0 || quotes.length > 0) && !this.busyAction;
+    const notSent = this.notSent.get(st.swarmId), version = st.waits?.version ?? this.snapshot?.selected?.planNow?.version?.n;
+    // What the message is about: the part, and its words as they were read.
+    const quoteEl = (q, i) => h_flex().id(`quote-${i}`).w_full().flex_none().pl(10).pr(4).py(5).gap(8).items_center().rounded(10).bg(hexAlpha(QUOTED, 0.12)).text_size(11.5).line_height("16px")
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().font_semibold().text_color(p.fg).child(q.head))
+        .child(div().truncate().text_color(q.at ? p.soft : "#ffc9a3").child(q.at ? q.text.replace(/\s+/g, " ").trim() : version ? `Changed in version ${version}` : "Changed in the plan")))
+      .child(quietButton({ div }, `quote-off-${i}`, base.Button.new(`quote-off-${i}`).tab_index(0).accessibility_label(`Take away the part from ${q.head}`).w(28).h(28).flex().items_center().justify_center().rounded(7)
+        .border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_color(p.muted).hover((h) => h.bg(p.raised).text_color(p.fg)).child(svg("mods/swarm/assets/icons/close.svg").size(13)),
+      (cx) => { this.quotes.set(st.swarmId, this.quotesOf(st).filter((_q, n) => n !== i)); this.composerInput.focus(); cx.notify(); }).flex_none());
     // Same anatomy as the chat's composer: rounded 20 card, input on top, one 34px footer row,
     // a 32px rounded-10 send button that turns solid once there is text.
     const sendBtn = h_flex().id("comp-send").flex_none().w(32).h(32).rounded(10).items_center().justify_center()
@@ -2359,15 +2593,16 @@ export default class SwarmStudio extends View {
           .child(div().flex_none().text_size(10.5).text_color(p.dim).child(preview.age))] : [])
         .child(v_flex().w_full().rounded(20).px(10).pt(12).pb(10).gap(6).border_1().border_color(hexAlpha(p.border, 0.9)).bg(p.card).shadow_sm()
           .children(chipEl ? [h_flex().w_full().gap(6).items_center().child(chipEl)] : [])
+          .children(quotes.length ? [v_flex().id("quotes").w_full().max_h(94).overflow_y_scroll().gap(6).children(quotes.map(quoteEl))] : [])
           .children(notSent ? [h_flex().id("not-sent").w_full().px(4).gap(8).items_center().text_size(12)
             .child(div().flex_none().font_semibold().text_color(p.bad).child("Not sent"))
-            .child(div().flex_1().min_w(0).truncate().text_color(p.muted).child(notSent))
-            .child(this.goPill(p, { id: "not-sent-back", label: "Put back", plain: true }, false, putBack))] : [])
+            .child(div().flex_1().min_w(0).truncate().text_color(p.muted).child(notSent.text || EXPLAIN))
+            .child(this.goPill(p, { id: "not-sent-back", label: "Put back", plain: true }, false, (cx) => this.putBack(st.swarmId, cx)))] : [])
           .child(Input.new(this.composerInput).w_full().h(30).px(4).text_size(13.5))
           .child(h_flex().w_full().h(34).gap(8).items_center()
             .child(hideBtn)
-            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.dim)
-              .child(target === "all" ? "Wakes everyone" : `Wakes @${target}`))
+            .child(div().id("comp-wakes").flex_1().min_w(0).truncate().text_size(11).text_color(p.dim)
+              .child(quotes.length ? "Goes to @coordinator" : target === "all" ? "Wakes everyone" : `Wakes @${target}`))
             .child(sendBtn))));
   }
 

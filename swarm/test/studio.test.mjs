@@ -938,7 +938,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         unread(); // also when no sha is known
         // While the plan is still loading Approve waits, in words too; loading always ends.
         const button = () => { const n = findNode(view.render(cx), "approve-run"); return [n.children[0], n.ops.accessibility_label[0]]; };
-        const planBody = () => { const tree = view.render(cx); return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
+        const planBody = () => { const tree = view.render(cx); return findNode(tree, "plan-md-0")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
         const READY = ["Approve and run", "Approve and run"], LOADING = ["Loading the plan…", "Loading the plan"];
         const start = (file) => { // the quest comes on screen, its plan is being read
           waiting();
