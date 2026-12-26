@@ -55,7 +55,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const nameOf = (id, short) => { const full = titles?.[id]; return full && full.split(":")[0].trim() === short ? full : short; };
   const groups = [];
   const tasks = is === "ok" && record ? record.tasks : [];
-  const failed = (id) => Boolean(known.get(id)?.failed);
+  const failed = (id) => Boolean(known.get(id)?.failed), works = (name) => people[name]?.state === "works";
   const stopOf = (t) => {
     const s = known.get(t.id), all = Object.values(t.lanes);
     if (s) return s.status === "stopped" ? s.stop ?? stops[t.id] ?? { why: "" } : null;
@@ -97,12 +97,14 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const ofStep = (s) => {
     const row = { no: s.no, name: nameOf(s.id, s.name), mark: "todo", who: "", why: "", at: null, lanes: null }, stop = s.stop ?? stops[s.id];
     if (s.status === "stopped") return { ...row, mark: "stop", why: `Stopped${stop?.why ? `: ${line(stop.why)}` : ""}` };
-    // Who only reads and is finished has the step no more.
-    const here = s.workers.filter((w) => !(w.does === "reader" && w.done)), of = (does) => here.filter((w) => w.does === does), is = (state) => here.find((w) => people[w.name]?.state === state);
+    // Who only reads and is finished has the step no more, once it stops working. A coordinator has no part in one.
+    const here = s.workers.filter((w) => !w.leads && !(w.does === "reader" && w.done && !works(w.name))), of = (does) => here.filter((w) => w.does === does), is = (state) => here.find((w) => people[w.name]?.state === state);
     const builder = of("builder").filter((w) => people[w.name]?.state !== "left").at(-1) ?? of("builder").at(-1), holder = builder ?? of("reader").at(-1) ?? (s.builds ? null : here.at(-1));
     const now = (name, does) => { const x = agentOn(name, does, people[name], paused); return numbered ? x : { ...x, who: x.mark === "rest" ? "Rests right now" : upper(x.who.replace(`@${name} `, "")) }; };
-    const has = s.workers.find((w) => people[w.name]?.state === "asks") ?? (s.status === "done" ? null : ["works", "quota", "error", "crashed", "stuck"].map(is).find(Boolean));
-    if (has) return { ...row, ...now(has.name, numbered ? `@${has.name} ${DOES[has.does]}` : "At work") };
+    // An agent can say done and work on. On work that nobody tested yet it is at work; a tick stays.
+    const states = s.status !== "done" ? ["works", "quota", "error", "crashed", "stuck"] : s.tested ? [] : ["works"];
+    const has = s.workers.find((w) => people[w.name]?.state === "asks") ?? states.map(is).find(Boolean);
+    if (has) return { ...row, ...now(has.name, numbered ? `@${has.name} ${DOES[has.tests ? "checker" : has.does]}` : "At work") };
     if (s.status === "done" && s.tested) return { ...row, mark: "done" };
     if (s.unclear) return { ...row, mark: "wait", who: "The test could not be done" };
     if (s.failed) return { ...row, mark: "wait", who: builder ? `A check found faults in what @${builder.name} did` : "A check found faults" };
@@ -137,10 +139,13 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const rows = groups.flatMap((g) => g.rows), counted = is === "ok" && numbered && rows.length > 0;
   const nos = (...marks) => rows.filter((r) => marks.includes(r.mark)).map((r) => r.no);
   const total = counted ? rows.length : null, done = counted ? nos("done").length : null, every = counted && done === total;
-  const atWork = numbered ? nos("now").length ? nos("now", "rest", "ask") : [] : [], ended = [...open.values()].filter((q) => q.stopped && !q.locked);
+  // Steps that no row shows at work although one of their agents is: its part is done, or the step is.
+  const still = (is) => rows.filter((r) => is(r.mark) && [...(known.get(r.no)?.workers ?? []).filter((w) => !w.leads).map((w) => w.name), ...Object.values(tasks.find((t) => t.id === r.no)?.lanes ?? {}).map((l) => l.agent)].some(works)).map((r) => r.no);
+  const atWork = !numbered ? [] : nos("now").length ? nos("now", "rest", "ask") : still((mark) => !["done", "stop", "pause"].includes(mark)), ended = [...open.values()].filter((q) => q.stopped && !q.locked);
   const stopped = numbered ? groups.filter((g) => !ended.some((q) => q.id === g.id)).flatMap((g) => g.rows).filter((r) => r.mark === "stop").map((r) => r.no) : [];
-  const busy = nos("now").length > 0 || extra?.running > 0;
-  const working = atWork.length ? upper(stepsIn(atWork)) : !busy ? "Nobody works right now" : numbered ? `${extra.label}: ${extra.running} running` : "";
+  const busy = nos("now").length > 0 || atWork.length > 0 || extra?.running > 0;
+  const passed = numbered && !busy ? still((mark) => mark === "done") : [], named = atWork.length ? atWork : passed; // passed ones only when nothing else is at work
+  const working = named.length ? upper(stepsIn(named)) : !busy ? "Nobody works right now" : numbered ? `${extra.label}: ${extra.running} running` : "";
 
   // What waits for the person, the most urgent first. Only one fits in the bar, and its button opens that one.
   const holds = asks.filter((a) => a.holds);
@@ -165,9 +170,9 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
         : is === "unread" ? { kind: "none", word: "Reading the steps", text: "" }
           : every ? { kind: "done", word: "Every step is done", text: "" }
             : busy ? { kind: "work", word: "Building", text: [stops_, paused_, working].filter(Boolean).join(". ") }
-              : stops_ ? { kind: "stop", word: "Stopped", text: stops_ } : { kind: "rest", word: "Waiting", text: working };
+              : stops_ ? { kind: "stop", word: "Stopped", text: stops_ } : passed.length ? { kind: "work", word: "Building", text: working } : { kind: "rest", word: "Waiting", text: working };
   const head = is === "bad" ? "The steps can't be read right now" : is === "unread" ? "Reading the steps" : paused ? "Paused"
-    : every ? "Every step is done" : atWork.length ? `Now: ${stepsIn(atWork)}` : working || "Building";
+    : every ? "Every step is done" : named.length ? `Now: ${stepsIn(named)}` : working || "Building";
   for (const g of groups) if (live && bar.action?.quest !== g.id && pausedNow.some((q) => q.id === g.id)) g.action = resumes(open.get(g.id));
   return {
     is, done, total, head, waiting, bar, groups, ...(paused && bar.kind === "ask" ? { pause: { text: pauseWords, ...can({ kind: "resume", by: paused.by }) } } : {}), calm: is === "bad" ? "The agents are not affected. It tries again by itself." : calm,
