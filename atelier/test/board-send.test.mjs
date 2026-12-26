@@ -43,6 +43,8 @@ test("one bad field refuses the whole send, and says which one", () => {
     assert.match(said, says, JSON.stringify(more));
     assert.match(said, /^Change 2: /, "and in which change");
   }
+  const third = []; third[2] = change();
+  for (const changes of [new Array(3), third, [change(), , change()]]) assert.match(why(message({ changes })) ?? "taken", /^Change [12]: the step/, "a list with holes");
   for (const bad of [null, "x", [], 5]) assert.match(why(message({ changes: [bad] })) ?? "taken", /step/, JSON.stringify(bad));
   assert.equal(why(message({ v: 0, changes: Array(30).fill(change({ step: "a".repeat(60), agent: "a".repeat(24), model: "a".repeat(80), effort: "a".repeat(60), why: "a".repeat(200) })) })), null, "each at its limit");
 });
@@ -257,8 +259,9 @@ test("in the shell", { skip: noChrome, timeout: 180000 }, async (t) => {
   await t.test("what the played board sends goes to the app, and the board hears the panel's yes", async () => {
     await x.play(M);
     await quiet(); // since the page opened
-    const m = await x.give(M, { text: "hi", swarmId: "other" });
-    assert.deepEqual(Object.keys(m).sort(), ["at", "changes", "ref", "type", "v"]);
+    const m = await x.give(M, { text: "hi", swarmId: "other", canvas: "other" });
+    assert.deepEqual(Object.keys(m).sort(), ["at", "canvas", "changes", "ref", "type", "v"]);
+    assert.equal(m.canvas, x.s.id, "the page's own canvas, whatever the board says");
     assert.deepEqual([m.v, m.changes], [3, [CHANGE]]);
     assert.ok(Math.abs(Date.now() - m.at) < 5000);
     assert.equal((await got()).some((g) => g.ok), false, "not before the panel answers");
@@ -292,6 +295,16 @@ test("in the shell", { skip: noChrome, timeout: 180000 }, async (t) => {
     assert.equal((await sent()).length, n);
     const m = await x.give(M);
     assert.equal(m.type, "quest-send", `2.1 s after: ${JSON.stringify(m)}`);
+    await answer(m.ref, true);
+  });
+  await t.test("an agent's command that fails holds nothing back after its 2 seconds", async () => {
+    await quiet();
+    const r = await cmd("state", {});
+    assert.match(r.error ?? "", /no logic state/, JSON.stringify(r));
+    assert.match((await x.give(M)).why, /agent/, "it counted as a step");
+    await v.ev("__tick(2000)");
+    const m = await x.give(M);
+    assert.equal(m.type, "quest-send", `2 s after: ${JSON.stringify(m)}`);
     await answer(m.ref, true);
   });
   await t.test("a wait counts as a step while it runs and after it; a look doesn't", async () => {
@@ -391,7 +404,7 @@ async function handover(t, { canvas = "data/herdr-swarm/shop-1a2b/drawing", plan
   Object.assign(view.getTab("atelier:1"), { created: true, canvas: { id: "c1", path: canvas, dir: fs.realpathSync(path.join(home, canvas)) } });
   Object.assign(view.getTab("atelier:2"), { created: true, canvas: { id: "c2", path: "/x", dir: "/x" } });
   const ref = crypto.randomUUID();
-  const send = (tab = "atelier:1", more = {}) => view.event({ op: "shell", id: tab, data: { type: "quest-send", ref, v: 3, changes: [CHANGE], at: 77, ...more } }, cx);
+  const send = (tab = "atelier:1", more = {}) => view.event({ op: "shell", id: tab, data: { type: "quest-send", canvas: tab === "atelier:1" ? "c1" : "c2", ref, v: 3, changes: [CHANGE], at: 77, ...more } }, cx);
   return { view, ran, told, send, ref, home, drawing: () => herdr.shared.get("swarm.drawing") ?? null };
 }
 const later = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -436,6 +449,35 @@ test("a canvas that is no open quest's drawing is refused with the reason, and t
     assert.equal(x.told[0].ok, false); assert.match(x.told[0].why, says);
     assert.deepEqual([x.ran, x.drawing()], [[], null]);
   }
+});
+
+test("changes from a page whose canvas is not the tab's any more go to no quest", async (t) => {
+  const OTHER = "data/herdr-swarm/other-3c4d/drawing";
+  /** The tab gets the other quest's canvas, as openCanvas does while the old page is still there. */
+  const switchTab = (x) => { const dir = path.join(x.home, OTHER); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "../plan.json"), "{}"); x.view.tabs.get("atelier:1").canvas = { id: "c9", path: dir, dir: fs.realpathSync(dir) }; };
+  const refused = async (x, what) => {
+    await until(() => x.told.length || x.ran.length, "the answer");
+    assert.deepEqual([x.ran, x.drawing()], [[], null], what);
+    assert.equal(x.told[0].ok, false, what); assert.match(x.told[0].why, /Load the canvas again/, what);
+  };
+  const before = await handover(t);
+  switchTab(before); before.send();
+  await refused(before, "the tab has the other canvas when the message comes");
+  for (const [what, when] of [["while the mod looks where quests lie", (go) => go()], ["while it reads the plan", setImmediate]]) { // a file takes several turns of the loop to read, setImmediate is the next one
+    const x = await handover(t), exec = herdr.exec;
+    herdr.exec = async (cmd, args) => { const r = await exec(cmd, args); if (cmd.endsWith("/realpath")) when(() => switchTab(x)); return r; };
+    x.send();
+    await refused(x, `it gets it ${what}`);
+  }
+  for (const canvas of [undefined, null, ""]) {
+    const x = await handover(t);
+    x.send("atelier:1", { canvas });
+    await refused(x, "a message that names no canvas");
+  }
+  const none = await handover(t);
+  none.view.tabs.get("atelier:1").canvas = null;
+  none.send("atelier:1", { canvas: undefined });
+  await refused(none, "nor when the tab has none");
 });
 
 test("a Quest panel that doesn't open is a no, and leaves no changes behind for a card later", async (t) => {

@@ -852,7 +852,7 @@ async function main() {
       if (kind === 'painted' && document.body.dataset.state === 'starting' && boards.painted()) ready();
     },
   });
-  sends = createSends({ clock, toApp: post, tell: boards.tell,
+  sends = createSends({ clock, toApp: (m) => post({ ...m, canvas: canvas.id }), tell: boards.tell,
     state: () => ({ app: Boolean(window.webkit?.messageHandlers?.atelierShell), hidden: document.hidden, playing: tool === 'none' ? played.board : null, page }) });
   window.__atelierSent = sends.answered; // the mod: the Quest panel's answer
   document.addEventListener('visibilitychange', () => { if (!document.hidden) sends.shown(); });
