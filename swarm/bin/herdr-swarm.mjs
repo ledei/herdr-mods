@@ -496,8 +496,8 @@ export function createServer({
 
   // chatId/sessionFile of the chat hosted on `terminal` (or named `chatId`): newest trusted entry, live ones first.
   // {} when the registry has no match. `live` is the hc ls map when the caller has one.
-  function chatIdentity({ terminal = null, chatId = null, live = null } = {}) {
-    const hits = readChatRegistry()
+  function chatIdentity({ terminal = null, chatId = null, live = null, registry = readChatRegistry() } = {}) {
+    const hits = registry
       .filter((r) => (chatId ? r.chatId === chatId : terminal && r.terminal === terminal) && trustedReg(r, live))
       .sort((a, b) => (isLiveTerm(live?.[b.terminal]) - isLiveTerm(live?.[a.terminal])) || b.startedAt - a.startedAt);
     const hit = hits[0];
@@ -559,6 +559,22 @@ export function createServer({
     });
   }
 
+  /** Whether a record that names a chat names another one than `who`, as chatIdentity says it. Terminal numbers are reused. */
+  const namesAnother = (rec, who) => Boolean(rec?.chatId || rec?.sessionFile)
+    && !(who.chatId && who.chatId === rec.chatId) && !(who.sessionFile && who.sessionFile === rec.sessionFile);
+
+  // herdr-chat's list, read once for each answer of `hc ls`: the resolver runs for every agent every few seconds.
+  const registries = new WeakMap();
+  const registryOf = (terminals) => registries.get(terminals) ?? registries.set(terminals, readChatRegistry()).get(terminals);
+  /** Numbers are given out again: `terminal` is another chat's when herdr-chat's list says so. `hc ls` shows no labels. */
+  function takenBy(terminals, live, terminal, rec) {
+    if (!rec.chatId || !isLiveTerm(live[terminal])) return false;
+    const registry = registryOf(terminals);
+    // Trust asks `ps`, so only an entry that names another chat is asked about. No trusted entry: nobody has taken it.
+    return registry.some((r) => r.terminal === terminal && namesAnother(rec, r) && trustedReg(r, live))
+      && namesAnother(rec, chatIdentity({ terminal, live, registry }));
+  }
+
   // One record (coordinator or member): its stored terminal if live (backfilling a missing chat identity from the
   // registry), else the live terminal of the same chat (same sessionFile, or same chatId), persisted to members.json.
   // `terminals` = the `hc ls` list. An empty list means hc could not be asked, so the stored terminal stands unverified.
@@ -567,7 +583,8 @@ export function createServer({
     if (!rec) return { terminal: null, unresolved: true, reason: 'no such record' };
     if (!terminals.length) return { terminal: rec.terminal ?? null, verified: false, unresolved: !rec.terminal };
     const live = liveMapFrom(terminals);
-    if (rec.terminal && isLiveTerm(live[rec.terminal])) {
+    const taken = takenBy(terminals, live, rec.terminal, rec);
+    if (!taken && rec.terminal && isLiveTerm(live[rec.terminal])) {
       const noSf = `${swarmId}/${who}/${rec.chatId}`;
       if ((!rec.sessionFile || !rec.chatId) && !noSessionFile.has(noSf)) {
         const id = chatIdentity({ terminal: rec.terminal, chatId: rec.chatId ?? null, live });
@@ -581,9 +598,10 @@ export function createServer({
       return { terminal: rec.terminal, verified: true };
     }
     if (!rec.chatId && !rec.sessionFile) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and no chat identity is recorded` };
-    const hit = readChatRegistry()
-      .filter((r) => r.terminal && isLiveTerm(live[r.terminal]) && trustedReg(r, live) && ((rec.sessionFile && r.sessionFile === rec.sessionFile) || (rec.chatId && r.chatId === rec.chatId)))
+    const hit = registryOf(terminals)
+      .filter((r) => r.terminal && isLiveTerm(live[r.terminal]) && trustedReg(r, live) && ((rec.sessionFile && r.sessionFile === rec.sessionFile) || (rec.chatId && r.chatId === rec.chatId)) && !takenBy(terminals, live, r.terminal, rec))
       .sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (!hit && taken) return { terminal: null, unresolved: true, taken: true, reason: `terminal ${rec.terminal} is another chat's now, and its own chat was not found` };
     if (!hit) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and its chat has no live terminal` };
     const res = patchRecord(swarmId, who, { terminal: hit.terminal, chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) }, rec);
     if (res.terminalMoved) {
@@ -2159,6 +2177,13 @@ export function createServer({
     return names;
   }
 
+  /** A post that cannot be typed is not dropped in silence: the board says once whom it did not reach, and why. */
+  const tellUndelivered = (id, { seq, from }, to, why) => {
+    const head = `#${seq} was not delivered to @${to}: `;
+    if (from === 'watchdog' || readPosts(appHome, id).some((p) => p.from === 'watchdog' && p.text.startsWith(head))) return null;
+    return appendPost(appHome, id, { ts: now(), from: 'watchdog', to: from === PERSON ? [] : [from], text: `${head}${why}. It is saved on the board.`, channel: 'system', kind: 'system' });
+  };
+
   const beatFile = (id, seat) => path.join(swarmPaths(appHome, id).dir, `alive-${seat}.json`);
   /** Says that `seat`'s tool process is there. It never makes the folder of a removed quest again. */
   function signOfLife(id, seat) {
@@ -2219,7 +2244,10 @@ export function createServer({
         const theirs = keep.filter((w) => w.to === to && !unseenBy(to, posts.get(w.seq), membersData.members, board)).sort((a, b) => a.seq - b.seq);
         if (failed.has(to) || !theirs.length || theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
         if (pause && sq.holdsWake(pause, agents, { to })) continue;
-        const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
+        const found = resolveRecordTerminal(id, membersData, to, terminals);
+        // Whoever wrote a post that waits gets no answer any more, so the line is typed to them.
+        if (found.taken) for (const w of theirs) { const told = tellUndelivered(id, posts.get(w.seq), to, found.reason); if (told) keep.push({ seq: told.seq, to: posts.get(w.seq).from }); }
+        const { terminal } = found;
         const status = live[terminal]?.status;
         // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, no job of its own is waited for, and its chat took it in time.
         const first = switches.find((w) => w.name === to);
@@ -2254,10 +2282,6 @@ export function createServer({
     }));
     return due.some(({ to }) => !failed.has(to));
   }
-
-  /** Whether a record that names a chat names another one than `who`, as chatIdentity says it. Terminal numbers are reused. */
-  const namesAnother = (rec, who) => Boolean(rec?.chatId || rec?.sessionFile)
-    && !(who.chatId && who.chatId === rec.chatId) && !(who.sessionFile && who.sessionFile === rec.sessionFile);
 
   const mySeats = new Map(); // quest -> { stamp, seat }: read again when its members.json or my chat changes
   /** The quests in which this process's terminal, or the chat above it, has a seat. */
@@ -2459,6 +2483,11 @@ export function createServer({
         continue;
       }
       const res = resolveRecordTerminal(swarmId, membersData, target, terminals);
+      if (res.taken) {
+        tellUndelivered(swarmId, entry, target, res.reason); // not every caller reads the answer: the person's box does not
+        skipped.push({ target, reason: `not delivered: ${res.reason}. It is saved on the board` });
+        continue;
+      }
       if (!rec.terminal) {
         skipped.push({ target, reason: 'no terminal address' });
         continue;
@@ -6262,12 +6291,18 @@ export function createServer({
       const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
       return last?.kind === 'blocked' && !posts.some((p) => p.seq > last.seq && p.from !== 'watchdog' && p.to.includes(name));
     };
+    const finished = (name, m) => {
+      // With a lane the lists decide, and whoever has read before the approval still answers the plan.
+      if ((m.lane && lists) || (m.status !== 'killed' && beforeApproval(plan))) return Boolean(finishedWhy(name, m, posts, lists, plan));
+      // One more post undoes no done post. A "blocked" one does.
+      return posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0) && ['done', 'blocked'].includes(p.kind))?.kind === 'done';
+    };
     const stateOf = (name, m) => {
-      if (m.status === 'killed') return finishedWhy(name, m, posts, lists, plan) ? 'done' : 'stopped';
-      const t = live[m.terminal];
+      if (m.status === 'killed') return finished(name, m) ? 'done' : 'stopped';
+      const t = takenBy(terminals, live, m.terminal, m) ? undefined : live[m.terminal];
       if (isLiveTerm(t) && t.status === 'blocked') return 'blocked';
       if (isLiveTerm(t) && ['working', 'starting'].includes(t.status)) return 'working';
-      if (finishedWhy(name, m, posts, lists, plan)) return 'done';
+      if (finished(name, m)) return 'done';
       if (terminals.length && !isLiveTerm(t)) return 'stopped'; // hc that says nothing stops nobody
       return asks(name, m) ? 'blocked' : 'resting';
     };

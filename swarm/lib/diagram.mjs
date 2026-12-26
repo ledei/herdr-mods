@@ -22,6 +22,13 @@ const picked = (maker, model, effort) => {
   const id = m ? m[1] : model || 'default', level = m ? m[2] : effort || 'default';
   return { model: id, modelName: titled(id), effort: ['default', 'none'].includes(level) ? '' : level };
 };
+const words = (id) => id.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+/** Whether `run` is what `choice` says, the model compared as where the tool switches: "opus" is "claude-opus-5-6" there. */
+const isChoice = (run, choice) => {
+  const said = picked(choice.provider, choice.model, choice.effort);
+  const [a, b] = [words(run.model), words(said.model)];
+  return run.maker === choice.provider && run.effort === said.effort && (a.every((w) => b.includes(w)) || b.every((w) => a.includes(w)));
+};
 /** Those there of one line by what they run, each with its names; nobody there: the line's own. */
 function runsOf(line, there, name) {
   const runs = new Map();
@@ -90,18 +97,22 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
     const named = theirs.length ? theirs : lastOf(all); // who the box speaks of
     const runs = runsOf(line, named, name);
     const waits = new Map(); // what one waits to switch to and why -> who
+    let coming = false; // one of them waits to switch to what the line says
     for (const w of now.waiting) {
       const run = runs.find((r) => theirs.some((m) => m.name === w.name) && r.members.includes(w.name));
       if (!run) continue;
+      coming ||= isChoice({ maker: w.to.provider, ...picked(w.to.provider, w.to.model, w.to.effort) }, line);
       const words = switchedTo(run.maker, w.to), key = `${words} ${w.reason}`;
       if (!waits.has(key)) waits.set(key, { words, reason: w.reason, members: [] });
       waits.get(key).members.push(w.name);
     }
     const { maker, model, modelName, effort } = runs[0];
+    // Who chose, and why, is said only of what the line says: what runs may be the tool's or the coordinator's own switch.
+    const chosen = !line.by || line.by === 'plan' || coming || runs.every((r) => isChoice(r, line));
     return {
       key: name, kind: 'agent', role, col, members: named.length ? named.map((m) => m.name) : [name],
-      steps: builds, check, maker, model, modelName, effort, runs, by: line.by ?? 'plan',
-      ...(line.post ? { post: line.post } : {}), ...(line.why ? { why: line.why } : {}), reason: reasons[name] ?? '', state,
+      steps: builds, check, maker, model, modelName, effort, runs, reason: reasons[name] ?? '', state,
+      ...(chosen ? { by: line.by ?? 'plan', ...(line.post ? { post: line.post } : {}), ...(line.why ? { why: line.why } : {}) } : {}),
       ...(all.length && !theirs.length ? { ended: true } : {}), // all of them were ended: the top counts nobody
       ...(waits.size ? { waiting: [...waits.values()] } : {}),
     };
