@@ -253,7 +253,12 @@ test("the board you play moves up", { skip: noChrome, timeout: 400000 }, async (
     await r.openTweaks();
     await r.at();
     await new Promise((q) => setTimeout(q, 400)); // what settles after it
-    up(was, await r.at(), "it moves");
+    const now = await r.at();
+    up(was, now, "it moves");
+    await r.v.mouse("mousePressed", 560, 90, { button: "left", clickCount: 1 }); // a click beside the boards: the target is looked at again
+    await r.v.mouse("mouseReleased", 560, 90, { button: "left", clickCount: 1 });
+    await new Promise((q) => setTimeout(q, 400));
+    same(await r.at(), now, "the view stays where it was lifted to");
     assert.equal(await r.v.ev(`document.querySelector(".tweaks .sh .dim").textContent`), "Alpha");
   });
 
