@@ -212,7 +212,7 @@ export default class SwarmStudio extends View {
     this.composerInput = InputState.new({ placeholder: "Message the team…" });
     this.composerInput.on("submit", (_e, cx) => {
       // Enter with the @ list open picks its first agent instead of posting.
-      const first = this.mentionQ != null ? mentionOptions(this.mentionQ, this.snapshotNodes())[0] : null;
+      const first = this.mentionQ != null && !this.quotesOf(this.viewState()).length ? mentionOptions(this.mentionQ, this.snapshotNodes())[0] : null;
       if (first) this.pickChip(first.name, cx); else this.sendBoardPost(cx);
     });
     // The Keep's write state follows the message box: you type, the Guildmaster's monitor shows it.
@@ -1929,7 +1929,7 @@ export default class SwarmStudio extends View {
       .trigger(trigger).content(menu);
     return h_flex().w_full().flex_none().h(44).px(14).gap(8).items_center()
       .child(div().flex_none().child(picker))
-      .child(h_flex().flex_1().min_w(0).justify_end().child(bar(model.summary)))
+      .child(h_flex().flex_1().min_w(0).justify_end().child(bar(this.widthPt < HEAD_WIDE && (asks.length || cur.kind === "who") ? "" : model.summary)))
       .children(asks.length ? [this.renderAskAbout(st, p, asks)] : [])
       .children(cur.kind === "who" ? [this.goPill(p, { id: "open-diagram", label: this.drawing ? "Drawing…" : "Diagram", plain: true, off: Boolean(this.drawing) }, false, (cx) => this.openDiagram(st, cx))] : []);
   }
@@ -2527,11 +2527,11 @@ export default class SwarmStudio extends View {
         ? image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(14).flex_none()
         : svg("mods/swarm/swarm.svg").size(14).flex_none().text_color(p.muted);
     };
-    const chip = this.liveChip(st);
+    const chip = this.liveChip(st), quotes = this.quotesNow(st);
     const target = wakeTarget(chip);
     const tint = nodeOf(chip)?.providerMeta.color || p.accent;
     // Typing @ opens the agent list (name, provider, @all); a pick becomes the chip.
-    const options = this.mentionQ != null ? mentionOptions(this.mentionQ, st.allNodes) : [];
+    const options = this.mentionQ != null && !quotes.length ? mentionOptions(this.mentionQ, st.allNodes) : [];
     const mentionList = options.length
       ? v_flex().id("mention-list").w_full().p(4).gap(1).rounded(10).bg(p.surface).border_1().border_color(p.border).shadow_lg()
           .child(div().px(8).pt(4).pb(2).text_size(10.5).text_color(p.dim).child("Mention to send and filter"))
@@ -2542,7 +2542,6 @@ export default class SwarmStudio extends View {
             .child(div().flex_1().min_w(0).truncate().child(o.label))
             .child(div().text_size(10.5).text_color(p.dim).child(o.sub))))
       : null;
-    const quotes = this.quotesNow(st);
     const chipEl = chip && !quotes.length // about a part of the plan it goes to the coordinator, whoever was chosen
       ? h_flex().id("comp-chip").h(22).pl(8).pr(5).gap(5).items_center().rounded(11).cursor_pointer()
           .bg(hexAlpha(tint, 0.14)).border_1().border_color(hexAlpha(tint, 0.4)).text_size(11.5).font_medium().text_color(tint)

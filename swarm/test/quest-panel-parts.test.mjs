@@ -131,7 +131,7 @@ const mocks = {
   "gpui-base": `export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }) }) };
     export const TextView = { markdown: (id, text) => globalThis.__mk("markdown", text).id(id) }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: (id) => globalThis.__mk("popover").id(id) };
-    export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, focus: () => { globalThis.__typing++; }, on() {} }; } }; export const Input = { new: (s) => globalThis.__mk("input", s) };`,
+    export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, focus: () => { globalThis.__typing++; }, on(what, fn) { this[what] = fn; } }; } }; export const Input = { new: (s) => globalThis.__mk("input", s) };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = (cmd, args) => globalThis.__exec(cmd, args);
     export const focused = () => ({ terminal: "t1", tab: "a" }); export const agents = () => [{ address: "t1", tab: "a" }]; export const nextCommand = () => new Promise(no);
@@ -279,6 +279,17 @@ test("ask: with a quote the message goes to the coordinator alone, also when the
   view.sendBoardPost(cx);
   await rest();
   assert.deepEqual(posts(), [["post-person", "q1", "@build go on"]]);
+});
+
+test("ask: with a quote a name is only a word: no list of agents comes, and Enter sends", async () => {
+  const view = await open();
+  const typed = async (words) => { type(view, words); view.composerInput.change({}, cx); return byId(tree(view), "mention-list"); };
+  assert.ok(await typed("why @bu"), "as before");
+  await ask(view, "Three choices");
+  assert.equal(await typed("why @bu"), null);
+  view.composerInput.submit({}, cx);
+  await rest();
+  assert.match(posts()[0]?.at(-1) ?? "", /\n\nwhy @bu$/);
 });
 
 test("ask: only a quote and no words asks to explain it, and the cross takes it away", async () => {
