@@ -1568,6 +1568,11 @@ test('job: a chat that gives no answer at the first look after its turn is not s
     at += 10 * 60_000;
     for (let i = 0; i < 2; i++) { await s.tick(); at += 60_000; }
     assert.deepEqual([s.ops.length, s.lines().length], [0, reported ? 1 : 0], 'nothing is said about a job that nobody saw');
+    s.busy('build');
+    await s.tick();
+    s.busy('build', false);
+    await s.tick();
+    assert.equal(s.ops.length, 0, 'a turn in between, and the time begins anew');
     s.jobs('build', [JOB]);
     await s.tick();
     at += 60 * 60_000;
