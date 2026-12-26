@@ -554,6 +554,8 @@ test("Send it sends the words and decides nothing, and they are never lost", asy
   assert.equal(view.composerInput.value(), "Make it blue", "something else is running: they wait in the box");
   view.busyAction = null;
   await look(view);
+  await press(view, "approve-run"); // a send ends the question, also one that fails: it is asked again
+  await look(view);
   await press(view, "wait-send");
   assert.deepEqual([view.composerInput.value(), sent("approve"), sent("post-person").at(-1)], ["", [], ["post-person", "q1", "@all Make it blue"]]);
   await poll(view, waiting({ planNow: version(2), posts: [{ seq: 5, ts: 5, from: "user", as_person: true, to: ["coordinator"], kind: "message", text: "Make it blue" }] }));

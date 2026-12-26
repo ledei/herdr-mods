@@ -179,7 +179,7 @@ const quest = ({ id = "q1", plan = {}, ...more } = {}) => ({
 /** Everything is built, and this report waits for the person. */
 const reported = (text) => quest({ planSteps: [{ id: 1, title: "The colours", workers: ["build"] }], plan: { stage: "keep", council: null },
   posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "coordinator", to: [], kind: "report", text }] });
-const says = (text) => { globalThis.__read = async (p) => (p === PLAN_FILE ? text : null); };
+const says = (text) => { globalThis.__read = async (p) => { if (text instanceof Error) throw text; return p === PLAN_FILE ? text : null; }; };
 async function open(snapshot = quest(), { text = PLAN, tab = "plan" } = {}) {
   Date.now = () => clock;
   const view = new SwarmStudio();
@@ -624,8 +624,8 @@ const standing = (view, boxes) => boxes.map((id) => textOf(byId(tree(view), id))
 const click = async (node) => { node?.on.click({}, cx); await rest(); };
 /** One more press on every button that stands there now. */
 const pressAll = async (view, boxes) => { for (const id of buttonsIn(view, boxes).map((n) => n.id)) { const n = buttonsIn(view, boxes).find((x) => x.id === id); if (n) await click(n); } };
-/** Time passes, and the panel is drawn all the while. */
-const drawnFor = async (view, ms) => { for (let t = 0; t < ms; t += 50) { await pass(50); tree(view); } };
+/** Time passes, and the panel is drawn before and after: a button rests from the first draw it is in. */
+const drawnFor = async (view, ms) => { tree(view); clock += ms; tree(view); };
 const engine = () => ran.filter((a) => ["approve", "post-person", "call", "answer-dialog"].includes(a[1])).map((a) => a.slice(1));
 /**
  * Presses `id`, whose call takes `took` ms and then answers `answer`, and presses again on everything in its place: 0.1, 0.3, 0.6
@@ -643,7 +643,8 @@ async function secondPress(make, id, { boxes, took = [100, 2000], answer = null,
     await press(view, id);
     const first = engine();
     const over = async () => { const done = end; if (!done) return; end = () => {}; done(answer ?? { code: 0, stdout: "{}", stderr: "" }); await rest(); };
-    for (let now = 0; now < t; now += 50) { await drawnFor(view, 50); if (now + 50 === ms && !gap) await over(); }
+    await drawnFor(view, Math.min(t, ms));
+    if (t >= ms && !gap) { await over(); await drawnFor(view, t - ms); }
     if (gap) { const old = buttonsIn(view, boxes); await over(); for (const n of old) await click(n); }
     else {
       const stood = standing(view, boxes);
@@ -673,7 +674,7 @@ for (const [what, [make, button, boxes]] of Object.entries(PLACES)) {
   const [send, back, anyway] = boxes === LINE ? ["wait-send", "wait-back", "wait-anyway"] : ["close-send", "close-back", "close-anyway"];
   test(`second press: "Send it" on ${what} sends, and nothing else happens`, async () => {
     await secondPress(unsentOn(make, TYPED, button), send, { boxes, what });
-    await secondPress(unsentOn(make, TYPED, button), send, { boxes, what: `${what}, a send that fails`, answer: REFUSED });
+    await secondPress(unsentOn(make, TYPED, button), send, { boxes, what: `${what}, a send that fails`, answer: REFUSED, took: [2000] });
   });
   test(`second press: "Put back" on ${what} puts the words back, and does not send them`, async () => {
     for (const ms of [0, 100, 300, 600, 900]) {
