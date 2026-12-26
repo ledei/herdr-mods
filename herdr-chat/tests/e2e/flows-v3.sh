@@ -545,6 +545,8 @@ if want v3 || want codex; then
   [ "$(d 'd["dialog"] is not None and d["dialog"]["otherFocus"] is None')" = true ] && ok "Esc in the field hands the keyboard back; the card stays open" || fail "after Esc: dialog $(d 'd["dialog"]')"
   ask_key esc '[ "$(d "d[\"dialog\"]")" = null ]' "Esc in the composer closes the card in the chat"
   ask_key esc '[ "$(phase)" = idle ]' "Esc again is Stop" # the pin keeps the question; Codex waited for it
+  # Left open, it would go along with the next message, and the fake Codex would read those words as a script.
+  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" new_session >>"$LOG" 2>&1 || fail "a new session"
   expect '[ "$(phase)" = idle ]' "done" 15
 
   step "codex: an MCP form with no fields: Space does nothing, Enter accepts it"
