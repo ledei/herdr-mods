@@ -18,7 +18,7 @@ function el() {
           else if (c.__node) target.kids.push(c.__node);
         };
         if (prop === "id") target.id = args[0];
-        else if (prop === "bg" || prop === "tooltip") target[prop] = args[0];
+        else if (["bg", "tooltip", "text_color", "min_h", "pr", "mr"].includes(prop)) target[prop] = args[0];
         else if (prop === "on_action") target.on[args[0]] = args[1];
         else if (String(prop).startsWith("on_")) target.on[prop] = args.at(-1);
         else if (prop === "child") add(args[0]);
@@ -513,7 +513,7 @@ test("pin questions: the answered list holds the newest five, with what each bec
   const text = pane(v);
   assert.match(text, /sending-answer.*On its way\./);
   assert.match(text, /gone\?.*Not needed any more/);
-  assert.match(text, /secret\?.*Answered\. The answer isn’t kept\./);
+  assert.match(text, /secret\?.*Answered\. Your answer isn’t saved here\./);
   assert.match(text, /edited\?.*Answered with your edited message\./);
   assert.match(text, /five-answer/);
   assert.doesNotMatch(text, /six-answer/);
@@ -579,7 +579,7 @@ test("pin questions: not delivered has Send again when the answer is kept, else 
 test("pin questions: a private answer is warned about, goes only in pin_answer and is cleared after", async () => {
   const v = chat([q("p", { kind: "input", questions: undefined, private: true, state: "open", ended: "restart" })]);
   open(v);
-  assert.match(textOf(byId(card(v), "pins-card-p")), /no longer waits.*Also a password would show there\./);
+  assert.match(textOf(byId(card(v), "pins-card-p")), /no longer waits.*Don’t type a password: it would be visible there\./);
   await type(v, "p", "hunter2", "v");
   const f = field(v, "p", "v");
   await press(v, "pins-send");
@@ -810,4 +810,18 @@ test("pin questions: Pi's question is known by its title and message; a failed s
   await v.sendNow();
   await v.sendNow();
   assert.deepEqual(v.sentQuestions(), [["i"], ["i"]]);
+});
+
+// ---------------------------------------------------------------- colours and room (panel-lead, #1346)
+
+test("pin questions: the dot is the number's blue, and the warning that nobody waits is no red", () => {
+  const v = chat([left("e", { asked: "wait", ended: "stopped" })], { pins: { unseen: 1 } });
+  assert.equal(byId(tabOf(v), "pins-dot").bg, T.accent);
+  const warning = all(open(v)).find((n) => n.text.some((s) => /no longer waits/.test(s)));
+  assert.equal(warning.text_color, T.foreground);
+});
+
+test("pin questions: the list's scroll bar has room beside the fields", () => {
+  const scroll = byId(open(chat([left("b")])), "pins-questions");
+  assert.ok(scroll.pr >= 10, `pr ${scroll.pr}`);
 });

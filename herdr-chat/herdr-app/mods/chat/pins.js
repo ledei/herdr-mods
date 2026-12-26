@@ -29,8 +29,10 @@ export function bindPinKeys(cx) {
 // A list capped at `maxH` that scrolls, its bar beside it. Not overflow_y_scrollbar(): with only a
 // max height it takes its content's height, so it clips and never scrolls.
 // `shrinks`: it also gives way when the card has less room than `maxH` (a dialog card under the chat).
-const scrolls = (id, maxH, inner, shrinks) => div().relative().when(shrinks, (e) => e.flex().flex_col().min_h(0).flex_shrink_1())
-  .child(div().id(id).max_h(maxH).when(shrinks, (e) => e.min_h(0).flex_shrink_1()).overflow_y_scroll().child(inner))
+// `gutter`: room for the bar beside what scrolls, taken from the card's padding, so a field's edge is not under it.
+const scrolls = (id, maxH, inner, shrinks, gutter = 0) => div().relative().when(shrinks, (e) => e.flex().flex_col().min_h(0).flex_shrink_1())
+  .when(gutter > 0, (e) => e.mr(-gutter))
+  .child(div().id(id).max_h(maxH).when(shrinks, (e) => e.min_h(0).flex_shrink_1()).when(gutter > 0, (e) => e.pr(gutter)).overflow_y_scroll().child(inner))
   .child(Scrollbar.vertical(id).absolute().inset_0());
 
 // The card and its tab lie over the chat: the wheel and a press on them stay with them, or the chat under
@@ -342,7 +344,7 @@ export class PinCard {
       .on_click((_e, cx) => this.toggle(cx))
       .child(div().relative().child(icon("pin", 14).text_color(t.foreground))
         // The agent changed the poster or a pin since the card was last open.
-        .children(unseen && !this.open ? [div().id("pins-dot").absolute().top(-3).right(-4).w(7).h(7).rounded_full().bg(t.blocked)] : []))
+        .children(unseen && !this.open ? [div().id("pins-dot").absolute().top(-3).right(-4).w(7).h(7).rounded_full().bg(t.accent)] : []))
       .child(this.open ? icon("x", 12).text_color(t.muted)
         : count ? div().id("pins-count").w(16).h(16).rounded_full().bg(questionWaits(p) ? t.blocked : t.accent).flex().items_center().justify_center()
           .text_size(9.5).font_bold().text_color(t.background).child(String(Math.min(count, 99)))
@@ -400,7 +402,7 @@ export class PinCard {
   questionsPane(t) {
     const [list, footer] = this.questions.view(t, { agent: this.v.providerName(), md: (id, text) => this.md(id, { above: 0, below: 0 }, text) });
     // The list gives way, so the button under it stays in the card.
-    return v_flex().gap(12).min_h(0).flex_shrink_1().child(scrolls("pins-questions", Math.max(120, this.h - 270), list, true)).children(footer);
+    return v_flex().gap(12).min_h(0).flex_shrink_1().child(scrolls("pins-questions", Math.max(120, this.h - 270), list, true, 12)).children(footer);
   }
 
   posterPane(t, p, agent) {

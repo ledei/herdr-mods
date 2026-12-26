@@ -563,7 +563,7 @@ export class PinQuestions {
       .children(k === 0 ? message : [])
       .children(kept ? [div().px(6).text_size(12.5).child(kept[k])] : form ? [this.answerRows(t, q, p, form, late.get(q.id))] : [])));
     if (q.earlier) card.child(line("Asked in another conversation. Open that one to answer."));
-    if (late.get(q.id) && !q.earlier) card.child(line(`${WAITS_NO_MORE(agent)}${q.private ? " Also a password would show there." : ""}`, t.blocked));
+    if (late.get(q.id) && !q.earlier) card.child(line(`${WAITS_NO_MORE(agent)}${q.private ? " Don’t type a password: it would be visible there." : ""}`, t.foreground));
     if (q.state === "answered" && q.delivery === "undelivered" && !q.earlier) {
       card.child(h_flex().px(6).gap(8).items_center().child(div().flex_1().text_size(11.5).text_color(t.blocked).child("Not delivered."))
         .children(kept ? [this.small(t, `pins-again-${q.id}`, "Send again", (cx) => this.send([this.entry(q, late.get(q.id), true)], cx))] : []));
@@ -602,7 +602,7 @@ export class PinQuestions {
   answeredRow(q, { t, agent, md }) {
     const texts = answerTexts(q);
     const said = (k) => q.state === "withdrawn" ? "Not needed any more" : q.state === "declined" ? "You didn’t answer"
-      : texts?.[k] ?? (q.private ? "Answered. The answer isn’t kept." : "Answered with your edited message.");
+      : texts?.[k] ?? (q.private ? "Answered. Your answer isn’t saved here." : "Answered with your edited message.");
     const canChange = !q.earlier && (q.state === "declined" || q.delivery === "delivered");
     return v_flex().id(`pins-done-${q.id}`).flex_none().px(11).py(8).gap(8).rounded(12).bg(t.background).border_1().border_color(t.border).text_size(12.5)
       .children(this.asker(t, q, md))
