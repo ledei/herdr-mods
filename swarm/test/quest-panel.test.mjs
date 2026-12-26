@@ -39,7 +39,7 @@ const mocks = {
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }) }) };
     export const TextView = { markdown: (id, text) => globalThis.__mk("markdown", text).id(id) }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: (id) => globalThis.__mk("popover").id(id) };
     export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, on() {} }; } }; export const Input = { new: m("input") };`,
-  herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
+  herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: globalThis.__zoom ?? 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = (cmd, args) => globalThis.__exec(cmd, args);
     export const focused = () => ({ terminal: "t1", tab: "a" }); export const agents = () => [{ address: "t1", tab: "a" }]; export const nextCommand = () => new Promise(no);
     export const notify = (n) => globalThis.__said.push(n); export const openOverlay = no; export const run = no; export const readTextFile = (p) => globalThis.__read(p); export const writeTextFile = async (_p, text) => { globalThis.__wrote.push(text); };
@@ -82,7 +82,7 @@ before(async () => {
 after(() => {
   Date.now = realNow;
   hooks.deregister();
-  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi", "__record"]) delete globalThis[k];
+  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi", "__record", "__zoom"]) delete globalThis[k];
 });
 beforeEach(() => {
   clock = 1_800_000_000_000;
@@ -93,6 +93,7 @@ beforeEach(() => {
   globalThis.__said = [];
   globalThis.__wrote = [];
   globalThis.__chatUi = globalThis.__record = null;
+  globalThis.__zoom = 1;
   globalThis.__read = async () => null;
 });
 
@@ -898,4 +899,99 @@ test("only a question that the tools call open stands at the end of the chat", (
     assert.deepEqual(decisionsOf(posts).open.map((q) => q.seq), open, `${name}: the tools`);
     assert.deepEqual(filterBoardPosts(posts).filter((p) => p.waits).map((p) => p.seq), open, `${name}: the chat`);
   }
+});
+
+// --- what planted faults showed that nobody looked at ---
+
+const dim = (tree, id) => byId(tree, id)?.ops.opacity?.[0] === 0.45;
+
+test("a button that rests looks like it, and one that works does not", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  assert.equal(dim(view.render(cx), "approve-run"), true);
+  await look(view);
+  assert.equal(dim(view.render(cx), "approve-run"), false);
+  view.viewMode = "studio";
+  assert.equal(dim(view.render(cx), "wait-look"), false, "Read plan only opens something: it never rests");
+  const unread = await open(waiting(), { text: new Error("gone") });
+  assert.equal(dim(unread.render(cx), "plan-again"), false, "nor does Try again");
+  const asks = await open(crewOf({ a: asking("a") }), { view: "studio" });
+  const all = () => ["ans-allow-a", "ans-deny-a", "ans-stop-a"].map((id) => dim(asks.render(cx), id));
+  assert.deepEqual(all(), [true, true, true]);
+  await look(asks);
+  assert.deepEqual(all(), [false, false, false]);
+  reply = (a) => (a[0] === "answer-dialog" ? new Promise(() => {}) : null);
+  await press(asks, "ans-allow-a");
+  assert.deepEqual(all(), [true, true, true], "the answer is on its way");
+});
+
+test("one of several designs open: that one shows, and nothing that waits can be approved from there", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  view.designs = ["one", "two"].map((slug) => ({ slug, title: `Design ${slug}`, board: `${slug}.dc.html`, canvas: "/c", approvedAt: "2026-01-01" }));
+  view.designSel = "two";
+  await look(view);
+  assert.deepEqual([buttonsOf(view.render(cx)), /Design two/.test(textOf(byId(view.render(cx), "doc-picker")))], [["wait-look"], true]);
+  view.designSel = "deleted";
+  assert.deepEqual([buttonsOf(view.render(cx)), textOf(byId(view.render(cx), "doc-picker")).includes("Plan")], [["approve-run"], true], "a design that is gone: the plan shows again");
+});
+
+test("the Plan tab's button and menu name what is open", async () => {
+  const name = async (snapshot) => { const view = await open(snapshot, { text: "# Plan" }); view.docMenuOpen = true; const tree = view.render(cx); return [textOf(byId(tree, "doc-picker")), textOf(byId(tree, "doc-waits")), textOf(byId(tree, "doc-plan"))].map((x) => x.replace(/[^\w ,.]/g, "").trim()); };
+  const [report, menu, plan] = await name(review());
+  assert.deepEqual([report, /^Report What was built and checked/.test(menu), /^Plan /.test(plan)], ["Report", true, true]);
+  assert.match((await name(design()))[1], /^The settings page A design to approve/);
+  assert.equal((await name(waiting()))[0], "Plan");
+});
+
+test("words in the box change nothing before Approve is pressed, and once they are taken out the plan is asked about again", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  write(view, "Make it blue");
+  assert.deepEqual(buttonsOf(view.render(cx)), ["approve-run"]);
+  await look(view);
+  await press(view, "approve-run");
+  assert.deepEqual(buttonsOf(view.render(cx)), ["wait-anyway", "wait-send"]);
+  write(view, "  ");
+  assert.deepEqual(buttonsOf(view.render(cx)), ["approve-run"]);
+});
+
+test("an agent's question has only the buttons that can answer it", async () => {
+  const ids = async (more, who = {}) => {
+    const view = await open(crewOf({ a: { ...asking("a", more), ...who } }), { view: "studio" }), found = [];
+    walk({ __node: card(view.render(cx))[0] }, (n) => { if (n.kind === "button") found.push(n.id.replace(/-a$/, "")); });
+    return found;
+  };
+  const only = (...kinds) => ({ choices: CHOICES.filter((c) => kinds.includes(c.id)) });
+  assert.deepEqual(await ids({}), ["needs-open", "scope-once", "scope-session", "ans-stop", "ans-deny", "ans-allow"]);
+  assert.deepEqual(await ids(only("yes", "no")), ["needs-open", "ans-deny", "ans-allow"], "one way to allow, one to deny");
+  assert.deepEqual(await ids(only("always", "no")), ["needs-open", "ans-deny", "ans-allow"]);
+  assert.deepEqual(await ids(only("no")), ["needs-open"], "nothing to allow: in its own chat");
+  assert.deepEqual(await ids({ method: "input" }), ["needs-open"]);
+  assert.deepEqual(await ids({}, { chatId: null }), ["needs-open"], "no chat to send the answer to");
+});
+
+test("out of quota: only other makers that are installed, or that there is none", async () => {
+  const of = async (availableProviders) => textOf(card((await open({ ...crewOf({ quiet: agent("builder", { rateLimit: { message: "Weekly limit reached" } }) }), availableProviders }, { view: "studio" })).render(cx))[0]);
+  assert.match(await of(["claude", "codex"]), /^@quiet is out of quota Weekly limit reached Continue with Codex$/);
+  assert.match(await of(["claude"]), /Continue with No other agent is installed\.$/);
+});
+
+test("with bigger text in Herdr the line still follows the pointer", async () => {
+  globalThis.__zoom = 2;
+  const view = await open(busy(), { view: "plan" });
+  stage(view.render(cx)).on.size({ width: 800, height: 760 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  await drag(view, 500, 440);
+  assert.equal(tall(view.render(cx)), 350, "60 pixels of the window are 30 points");
+});
+
+test("a quest that can only be read has no button that starts an agent, at any width", async () => {
+  const view = await open(quest({ readOnly: true, canPost: false }), { view: "studio" });
+  for (const width of [280, 700]) {
+    view.widthPt = width;
+    assert.deepEqual(["hdr-spawn", "hall-spawn"].map((id) => byId(view.render(cx), id)), [null, null], `${width}`);
+  }
+  const mine = await open(quest(), { view: "studio" });
+  mine.widthPt = 700;
+  assert.ok(byId(mine.render(cx), "hall-spawn"));
+  mine.widthPt = 400;
+  assert.equal(byId(mine.render(cx), "hall-spawn"), null, "no room: Add agent is in the head");
 });
