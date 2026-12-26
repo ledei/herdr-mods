@@ -299,13 +299,14 @@ export default class QuestPill extends View {
     const list = this.listNow(q), id = q.swarmId, bg = t.popover, { bar } = list, act = this.action(q, bar.action), open = Boolean(this.openBy[id]);
     const loud = bar.kind === "ask" || bar.kind === "pause", quiet = bestOf(bg, 4.5, [t.muted, t.foreground]);
     const [width, height] = this.room();
-    // With the report in: Complete quest too, and in a narrow chat both buttons go below the words, whole.
-    const ends = q.planDone && q.complete, two = ends && Boolean(act), below = ends && width < NARROW, off = Boolean(this.busyBy[id] || this.blockedBy[id]);
+    // With the report in: Complete quest too. Beside two buttons the count is said in fewer words, and where those don't fit either, both go below them (282: the buttons, the dot, the chevron and the gaps).
+    const ends = q.planDone && q.complete, brief = act && ends ? bar.text.replace(" steps done", " done") : bar.text;
+    const below = ends && (width < NARROW || (Boolean(act) && brief.length * 6.1 > width - 282 - bar.word.length * 6.9)), off = Boolean(this.busyBy[id] || this.blockedBy[id]);
     const buttons = [...(act ? [goButton(KIT, t, "qp-act", !act.off && width < NARROW && bar.kind === "pause" && bar.action?.quest ? "Resume" : act.label, act.says, act.off, act.press)] : []),
       ...(ends ? [goButton(KIT, t, "qp-complete", this.busyBy[id] ? "Completing…" : "Complete quest", "Complete quest", off, (cx) => this.askFirst(q, cx))] : [])];
     const actW = below ? 0 : (act ? Math.max(ACT_W, act.label.length * 6.6 + 34) : 0) + (ends ? 128 : 0);
     const short = width < NARROW && bar.kind === "pause" && Boolean(bar.action?.quest); // no room for a long button beside the words
-    const words = !short ? bar.text : bar.action.many && !bar.text.startsWith("You paused ") ? `${firstOf(list.groups.filter((g) => g.paused))}. ${bar.text}` : bar.text.replace("You paused ", "");
+    const words = !short ? (below ? bar.text : brief) : bar.action.many && !bar.text.startsWith("You paused ") ? `${firstOf(list.groups.filter((g) => g.paused))}. ${bar.text}` : bar.text.replace("You paused ", "");
     const text = `${words}${bar.more ? `, and ${bar.more} more` : ""}`, counts = loud ? "" : countWords(list), short_ = counts.split(",")[0];
     // What is to check again gives way first. The widths are estimates a little above Geist's: the gaps, the dot, the chevron and the step bar, then the words.
     const room = width - 105 - (width >= NO_BAR_W ? ONE_BAR_W + 9 : 0) - actW - bar.word.length * 6.9 - text.length * 6.1;

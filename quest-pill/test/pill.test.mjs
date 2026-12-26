@@ -341,7 +341,7 @@ test("the bar says which stage the quest is in, from the first agent to the repo
     assert.equal(said("council"), "Council | Auth refactor");
     assert.equal(said("council", { planNow: { version: null, designReady: { title: "The settings page", question: 7 } } }), "Design ready | The settings page | Look at design");
     const idle = { live: { state: "live", status: "idle" } };
-    assert.equal(textOf(show(view, cx, LIST({ plan: { stage: "keep" }, bo: idle, posts: [says(9, "coordinator", "report")] }))), "Ready for review | 1 of 4 steps done | Read report | Complete quest");
+    assert.equal(textOf(show(view, cx, LIST({ plan: { stage: "keep" }, bo: idle, posts: [says(9, "coordinator", "report")] }))), "Ready for review | 1 of 4 done | Read report | Complete quest");
   } finally { hooks.deregister(); }
 });
 
@@ -388,6 +388,12 @@ test("in a narrow chat the finished bar keeps both its buttons whole: they go be
     });
     assert.deepEqual(await seen(700), [true, true, false, false]);
     assert.deepEqual(await seen(320), [false, false, true, true]);
+    // The count in full where it stands alone, and a long one is never cut off beside the buttons.
+    assert.match(await at(320, () => textOf(show(view, cx, keep))), /1 of 4 steps done/);
+    const many = { ...keep, list: { ...keep.list, bar: { ...keep.list.bar, text: "12 of 12 steps done" } } }, bad = { ...keep, list: { ...keep.list, bar: { ...keep.list.bar, text: "3 of 4 steps done, 1 check failed" } } };
+    const where = (q) => at(700, () => { const el = show(view, cx, q); return [Boolean(byId(el, "qp-below")), textOf(byId(el, "qp-text") && { __node: byId(el, "qp-text") })]; });
+    assert.deepEqual(await where(many), [false, "12 of 12 done"]);
+    assert.deepEqual(await where(bad), [true, "3 of 4 steps done, 1 check failed"]);
     // The older bars and the question are no wider than the chat either, and only their words give way.
     await at(320, () => {
       const max = (el) => byId(el, "quest-pill").calls.filter((c) => c[0] === "max_w").at(-1)[1];
@@ -832,8 +838,8 @@ test("step list: before the approval, with the report in, and with an older Ques
     assert.match(textOf(show(view, cx, LIST({ plan: { stage: "council", council: { state: "awaiting_approval" } } }))), /^Plan ready \| Auth refactor \| Read plan/);
     // The finished bar keeps its button, with the list's count.
     const idle = { live: { state: "live", status: "idle" } }, keep = LIST({ plan: { stage: "keep" }, bo: idle });
-    assert.match(textOf(show(view, cx, keep)), /^Ready for review \| 1 of 4 steps done \| Read report \| Complete quest$/);
-    assert.match(textOf(show(view, cx, { ...keep, doneCount: 3 })), /1 of 4 steps done/, "one number everywhere: the list's");
+    assert.match(textOf(show(view, cx, keep)), /^Ready for review \| 1 of 4 done \| Read report \| Complete quest$/);
+    assert.match(textOf(show(view, cx, { ...keep, doneCount: 3 })), /1 of 4 done/, "one number everywhere: the list's");
     const old = LIST();
     delete old.list; delete old.bar;
     assert.match(textOf(show(view, cx, old)), /^Ongoing quest/);
