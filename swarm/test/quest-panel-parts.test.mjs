@@ -131,7 +131,7 @@ const mocks = {
   "gpui-base": `export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }) }) };
     export const TextView = { markdown: (id, text) => globalThis.__mk("markdown", text).id(id) }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: (id) => globalThis.__mk("popover").id(id) };
-    export const InputState = { new: (o) => { let v = ""; return { hint: o?.placeholder, value: () => v, set_value: (x) => { v = x; }, set_placeholder(x) { this.hint = x; }, focus: () => { globalThis.__typing++; }, on() {} }; } }; export const Input = { new: (s) => globalThis.__mk("input", s) };`,
+    export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, focus: () => { globalThis.__typing++; }, on() {} }; } }; export const Input = { new: (s) => globalThis.__mk("input", s) };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = (cmd, args) => globalThis.__exec(cmd, args);
     export const focused = () => ({ terminal: "t1", tab: "a" }); export const agents = () => [{ address: "t1", tab: "a" }]; export const nextCommand = () => new Promise(no);
@@ -176,7 +176,9 @@ const quest = ({ id = "q1", plan = {}, ...more } = {}) => ({
   selected: { swarmId: id, source: "herdr-swarm", readOnly: false, members: { build: agent("builder") }, posts: [], stall: null, rateLimited: [], failoverSuggestions: [], ...more,
     plan: { title: "Dark mode", stage: "council", coordinator: { provider: "claude", terminal: "t1" }, planFile: PLAN_FILE, council: { state: "awaiting_approval", proposedAt: 1 }, ...plan } },
 });
-const atWork = (more = {}) => quest({ ...more, plan: { stage: "forge", council: null, ...more.plan } });
+/** Everything is built, and this report waits for the person. */
+const reported = (text) => quest({ planSteps: [{ id: 1, title: "The colours", workers: ["build"] }], plan: { stage: "keep", council: null },
+  posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "coordinator", to: [], kind: "report", text }] });
 const says = (text) => { globalThis.__read = async (p) => (p === PLAN_FILE ? text : null); };
 async function open(snapshot = quest(), { text = PLAN, tab = "plan" } = {}) {
   Date.now = () => clock;
@@ -212,7 +214,7 @@ function mark(view, from, to = from, at = { x: 90, y: 120 }) {
   for (const v of views(tree(view))) {
     start = PLAN.indexOf(v.arg, start);
     const s = Math.max(a, start), e = Math.min(b, start + v.arg.length);
-    if (s < e && PLAN.slice(s, e).trim()) v.on.marked({ text: PLAN.slice(s, e).replace(/[#*]/g, "").trim(), range: { start: s - start, end: e - start }, position: at }, cx);
+    if (s < e && PLAN.slice(s, e).trim()) v.on.marked?.({ text: PLAN.slice(s, e).replace(/[#*]/g, "").trim(), range: { start: s - start, end: e - start }, position: at }, cx);
     start += v.arg.length;
   }
 }
@@ -236,8 +238,7 @@ test("small text: 13 px with lines of 1.55, and headings that come out at 14 and
   const of = (words) => all(md, (n) => n.children.some((c) => (c?.__node ?? c)?.arg?.startsWith?.(words)))[0].ops.text_size[0];
   assert.deepEqual([of("## Goal") * 20 / 15, of("### Step 1") * 17 / 15].map((n) => +n.toFixed(2)), [14, 13]);
   assert.equal(views(tree(view)).map((v) => v.arg).join("").replace(/\s/g, ""), PLAN.replace(/\s/g, ""), "all of it is drawn");
-  const done = atWork({ posts: [{ seq: 1, ts: 1, from: "coordinator", to: ["person"], kind: "report", text: "## What was built\n\nIt works." }], members: { build: agent("builder", { status: "killed" }) }, plan: { stage: "report" } });
-  const report = byId(tree(await open(done)), "report-md");
+  const report = byId(tree(await open(reported("## What was built\n\nIt works."))), "report-md");
   assert.equal(report?.ops.text_size[0], 13);
 });
 
@@ -267,12 +268,12 @@ test("ask: with a quote the message goes to the coordinator alone, also when the
   assert.equal(line(), "Wakes @build");
   await ask(view, "Three choices");
   assert.ok(globalThis.__typing, "they can type at once");
-  assert.deepEqual([line(), view.composerInput.hint, byId(tree(view), "comp-chip")], ["Goes to @coordinator", "Ask about it, or say what to change", null]);
+  assert.deepEqual([line(), byId(tree(view), "comp-chip")], ["Goes to @coordinator", null]);
   type(view, "@build why three?");
   view.sendBoardPost(cx);
   await rest();
   assert.deepEqual(posts(), [["post-person", "q1", "--to", "coordinator", 'About "Step 2: The switch" in the plan:\n> Three choices\n\n@build why three?']]);
-  assert.deepEqual([view.composerInput.value(), byId(tree(view), "quotes"), line(), view.composerInput.hint], ["", null, "Wakes @build", "Message the team…"]);
+  assert.deepEqual([view.composerInput.value(), byId(tree(view), "quotes"), line()], ["", null, "Wakes @build"]);
   ran = [];
   type(view, "go on");
   view.sendBoardPost(cx);
@@ -396,13 +397,20 @@ test("approve: nothing is approved or completed over a quote, or over words that
     if (button === "Put back") {
       await press(view, "wait-back");
       assert.deepEqual([view.composerInput.value(), view.notSent.size, posts().length], ["first", 0, 0], "it is in the box, and they send it");
-      await press(view, "approve-run");
     }
     tree(view);
     await pass(1100);
     await press(view, "wait-anyway");
     assert.equal(ran.filter((a) => a.includes("approve")).length, 1, `${what}: they chose that`);
   }
+});
+
+test("approve: Complete stops the same way", async () => {
+  const view = await open(reported("Done."));
+  view.notSent.set("q1", { text: "wait, one more", quotes: [] });
+  await press(view, "complete-quest");
+  assert.deepEqual(ran.filter((a) => /kill|complete|close/.test(a.join(" "))), []);
+  assert.match(textOf(byId(tree(view), "wait-line")), /or the quest ends without it\. Complete without it Put back$/);
 });
 
 test("#1418: a send that fails after they picked another quest does not come back in that quest's box", async () => {

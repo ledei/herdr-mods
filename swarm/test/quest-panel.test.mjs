@@ -395,7 +395,7 @@ test("another document open on Plan: the line only takes you back to the one tha
 
 test("the Plan tab shows the report, and the design that waits, and the plan is still there to open", async () => {
   let view = await open(review(), { text: "# Plan" });
-  assert.equal(byId(view.render(cx), "report-md")?.arg, "# The report\n\nIt is dark now.");
+  assert.equal(["report-md-0", "report-md-13"].map((id) => byId(view.render(cx), id)?.arg).join(""), "# The report\n\nIt is dark now.", "a view for the heading and one for the text");
   await press(view, "doc-plan");
   assert.equal(byId(view.render(cx), "report-md"), null);
   assert.deepEqual(buttonsOf(view.render(cx)), ["wait-look"], "the plan is open now, not the report");
