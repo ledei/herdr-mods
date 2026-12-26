@@ -1,10 +1,14 @@
 // install.sh swarm in a temp HOME: every module the CLI imports ships, so the installed CLI starts.
+// And install.sh's stop of an old Atelier server signals nothing on a token that does not prove the server.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import http from 'node:http';
+import { once } from 'node:events';
+import { spawn, spawnSync, execFile } from 'node:child_process';
+import { setup } from './fake/side-run.mjs';
 
 const REPO = path.resolve(import.meta.dirname, '..', '..');
 
@@ -100,4 +104,77 @@ test('install.sh swarm: a skill file the person changed is named when it is repl
   assert.match(install(), new RegExp(`Left ${skill} [^\\n]*link`));
   assert.deepEqual(fs.readdirSync(repo), ['SKILL.md']);
   assert.equal(fs.readFileSync(path.join(repo, 'SKILL.md'), 'utf8'), 'MY SKILL');
+});
+
+test('install.sh swarm: lib/diagram is installed whole, a file no longer shipped goes, and the installed tool draws', async () => {
+  const s = setup();
+  await s.start();
+  const app = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-install-'))), 'app');
+  const env = { ...process.env, HOME: path.dirname(app), HERDR_APP_HOME: app, HERDR_SKIP_SKILLS: '1' };
+  const install = () => {
+    const r = spawnSync('sh', [path.join(REPO, 'install.sh'), '--no-connect', 'swarm', '--home', app], { env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+  };
+  const lib = path.join(app, 'bin', 'swarm', 'lib', 'diagram');
+  install();
+  fs.writeFileSync(path.join(lib, 'old.js'), 'no longer shipped');
+  install();
+  const shipped = fs.readdirSync(path.join(REPO, 'swarm', 'lib', 'diagram')).sort();
+  assert.ok(shipped.includes('LICENSE'), 'the licence ships');
+  assert.deepEqual(fs.readdirSync(lib).sort(), shipped);
+  const r = spawnSync(path.join(app, 'bin', 'herdr-swarm'), ['diagram', s.id], { env: { ...s.env, HERDR_APP_HOME: s.appHome }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(fs.existsSync(path.join(JSON.parse(r.stdout).data.canvas, 'Who.dc.html')));
+});
+
+// ---- install-helpers.sh stops an old server. Each server here is one the test started in a made-up home.
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const STOP = /<<'JS' \|\| true\n([\s\S]*?)\nJS\n$/.exec(fs.readFileSync(path.join(REPO, 'atelier', 'install-helpers.sh'), 'utf8'))[1];
+/** The installer's last part, the script that stops, run for the home `app`: its lines about the server. */
+function stop(app) {
+  return new Promise((ok, no) => {
+    const child = execFile(process.execPath, ['-', app], { timeout: 60000 }, (e, out) => (e ? no(e) : ok(out.split('\n').filter(Boolean))));
+    child.stdin.end(STOP);
+  });
+}
+/** A home with this repo's server running from it: { app, ui, token, pid }. The server is stopped when the test ends. */
+async function running(t) {
+  const app = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-stop-')));
+  for (const p of ['server', 'shell', 'bin/tools']) fs.cpSync(path.join(REPO, 'atelier', p), path.join(app, 'atelier', p), { recursive: true });
+  const child = spawn(process.execPath, [path.join(app, 'atelier', 'server', 'atelierd.mjs')], { stdio: 'ignore', env: { ...process.env, ATELIER_HOME: path.join(app, 'data', 'atelier'), ATELIER_IDLE_MS: '600000' } });
+  t.after(async () => {
+    child.kill('SIGTERM');
+    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
+    fs.rmSync(app, { recursive: true, force: true });
+  });
+  const file = path.join(app, 'data', 'atelier', 'run', 'atelierd.json');
+  for (let i = 0; i < 200; i++) {
+    try {
+      const pf = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (pf.pid === child.pid && (await fetch(`${pf.ui}/__atelier/ping`)).ok) return { app, file, ...pf };
+    } catch {}
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('the server did not come up');
+}
+/** A port file that names this home's own server, but cannot show that it may stop it. */
+async function leftAlone(t, home, pf) {
+  fs.writeFileSync(home.file, JSON.stringify(pf));
+  const said = await stop(home.app);
+  assert.equal(said.length, 1, said.join('\n'));
+  assert.match(said[0], /Nothing was stopped\./);
+  assert.ok(alive(home.pid), 'this home\'s server');
+}
+
+test('install.sh: its own server is not stopped on a port file with a wrong token', async (t) => {
+  const home = await running(t);
+  await leftAlone(t, home, { ui: home.ui, token: 'b'.repeat(64), pid: home.pid });
+});
+
+test('install.sh: a token that is not asked for proves nothing, though the process is its own server', async (t) => {
+  const home = await running(t);
+  const open = http.createServer((req, res) => res.end(JSON.stringify({ app: 'atelierd' })));
+  await new Promise((r) => open.listen(0, '127.0.0.1', r));
+  t.after(() => { open.closeAllConnections(); open.close(); });
+  await leftAlone(t, home, { ui: `http://127.0.0.1:${open.address().port}`, token: home.token, pid: home.pid });
 });

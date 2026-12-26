@@ -227,6 +227,10 @@ if [ "$name" = swarm ]; then
   for f in "$src/lib"/*.mjs; do
     cp "$f" "$home/bin/swarm/lib/$(basename "$f")"
   done
+  # lib/diagram/ goes whole: the drawing's code, styles, pictures and the licence of the controller in it. It replaces the
+  # old folder, so a file that is no longer shipped goes too.
+  rm -rf "$home/bin/swarm/lib/diagram"
+  cp -R "$src/lib/diagram" "$home/bin/swarm/lib/diagram"
   printf '#!/bin/sh\n# Installed by herdr-mods install.sh: cross-provider Swarm MCP + CLI.\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/swarm/bin/herdr-swarm.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-swarm.new"
   chmod 755 "$home/bin/.herdr-swarm.new"
   mv -f "$home/bin/.herdr-swarm.new" "$home/bin/herdr-swarm"

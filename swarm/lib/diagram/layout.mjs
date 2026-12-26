@@ -60,8 +60,9 @@ export function layout(D, measure) {
     const tx = numbered ? 54 : 14;
     const tw = w - tx - 12;
     const rows = []; // { cls, text, num? }
+    const label = [];
     const add = (cls, text, width, size, weight) => wrap(text, width, measure, size, weight).forEach((t) => rows.push({ cls, text: t }));
-    const name = (text, num) => { const at = rows.length; add('name', text, tw, 14, 600); if (num !== undefined) rows[at].num = num; };
+    const name = (text, num) => { label.push(text); const at = rows.length; add('name', text, tw, 14, 600); if (num !== undefined) rows[at].num = num; };
     let maker = null;
     if (node.kind === 'you') { name('You approve the plan'); add('purpose', 'then building starts', tw); }
     else if (node.kind === 'end') { name('You read the report'); add('purpose', 'the quest waits for you', tw); }
@@ -83,7 +84,7 @@ export function layout(D, measure) {
       }
     }
     const h = Math.max(min, rows.length * LINE + 24);
-    return { key: node.key, x, y: 0, w, h, tx, rows, maker, numbered };
+    return { key: node.key, label: label.join(' · '), x, y: 0, w, h, tx, rows, maker, numbered };
   }
   function place(b, y) {
     b.y = Math.round(y);
@@ -102,18 +103,21 @@ export function layout(D, measure) {
   const inBuild = D.nodes.filter((n) => n.kind === 'step' || n.col === 'build').sort((a, b) => stepOf.get(a.steps[0]).i - stepOf.get(b.steps[0]).i);
   const zoneOf = (n) => D.zones.find((z) => z.steps.includes(n.steps[0]));
   const groups = [...D.zones].sort((a, b) => b.steps.length - a.steps.length).map((zone) => ({ zone, nodes: inBuild.filter((n) => zoneOf(n) === zone) }));
-  groups.push({ zone: null, nodes: inBuild.filter((n) => !zoneOf(n)) });
+  // Leads none of whose part has a step come before the steps nobody leads: the lines to those cross the leads' column.
+  const loose = D.nodes.filter((n) => n.col === 'lead' && !D.zones.some((z) => z.lead === n.key && (z.steps.length)));
+  groups.push({ zone: null, nodes: inBuild.filter((n) => !zoneOf(n)), loose });
 
   let y = 40;
   let free = 40; // the next free place in the leads' column
   for (const n of D.nodes.filter((x) => x.col === 'research')) free = bottom(place(box(n, COL.lead.x, COL.lead.w), free).key) + 16;
   const led = new Map(); // lead -> the boxes it hands work to
   const unled = [];
-  const placedLeads = new Set();
-  for (const { zone, nodes } of groups) {
-    const lead = zone?.lead && !placedLeads.has(zone.lead) ? byKey.get(zone.lead) : null;
+  for (const { zone, nodes, loose: first = [] } of groups) {
+    for (const n of first) free = bottom(place(box(n, COL.lead.x, COL.lead.w), free).key) + 16;
+    const leadKey = zone?.lead && byKey.has(zone.lead) ? zone.lead : null;
+    const lead = leadKey && !boxes.has(leadKey) ? byKey.get(leadKey) : null; // its box stands at its first part
     if (!nodes.length && !lead) continue;
-    if (!lead) y = Math.max(y, free);
+    if (!leadKey) y = Math.max(y, free);
     const top = y;
     const title = zone ? wrap(zone.name, COL.build.w - 8, measure, 14, 600) : [];
     if (zone) y += 27 + title.length * LINE;
@@ -127,17 +131,16 @@ export function layout(D, measure) {
       if (after.length) {
         const follows = above && byKey.get(above).steps.some((s) => after.includes(s));
         const text = afterText(after);
-        const mark = { text, x: b.x + (follows ? 50 : 0), y: b.y - 24, w: measure(text, 11, 500) + text.length * 0.7 + 12 };
+        const mark = { text, x: b.x + (follows ? 50 : 0), y: b.y - 24, w: text.length * 7.3 + 12 }; // Geist Mono: 0.6 em and its spacing
         // A step it waits for that does not stand right above it has no line: the words alone say it.
         const from = follows ? above : inBuild.find((x) => x.steps.includes(after[0])).key;
         edges.push({ from, to: n.key, kind: 'wait', d: follows ? `M ${b.x + 40} ${bottom(above)} V ${b.y}` : '', mark });
       }
-      if (n.kind === 'agent') (lead ? led.set(lead.key, [...(led.get(lead.key) ?? []), n.key]) : unled.push(n.key));
+      if (n.kind === 'agent') (leadKey ? led.set(leadKey, [...(led.get(leadKey) ?? []), n.key]) : unled.push(n.key));
       y += b.h + 16;
       above = n.key;
     }
     if (lead) {
-      placedLeads.add(lead.key);
       const b = box(lead, COL.lead.x, COL.lead.w, { min: 96 });
       place(b, Math.max(free, (top + y) / 2 - b.h / 2, top));
       free = b.y + b.h + 16;
@@ -145,8 +148,6 @@ export function layout(D, measure) {
     }
     if (zone) { zones.push({ x: COL.build.x - 16, y: top, w: COL.build.w + 32, h: y - top, title: title.map((text, i) => ({ text, x: COL.build.x, y: top + 25 + i * LINE })) }); y += 20; }
   }
-  // A lead whose zone has no box of its own still has one box.
-  for (const n of D.nodes.filter((x) => x.col === 'lead' && !placedLeads.has(x.key))) free = bottom(place(box(n, COL.lead.x, COL.lead.w), free).key) + 16;
   const built = Math.max(y, free);
 
   // ---- Who checks, placed near what they check ----

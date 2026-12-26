@@ -54,7 +54,6 @@ function build(host) {
   const held = host.contains(document.activeElement) ? document.activeElement.closest('[data-node]')?.dataset.node : null;
   const made = layout(D, measurer());
   const byKey = new Map(D.nodes.map((n) => [n.key, n]));
-  const names = new Map(); // the big words of each box
 
   host.replaceChildren();
   const main = make(host, 'main');
@@ -110,9 +109,7 @@ function build(host) {
   }
   for (const b of made.boxes) {
     const node = byKey.get(b.key);
-    const name = b.rows.filter((r) => r.cls === 'name').map((r) => r.text).join(' ');
-    names.set(b.key, name);
-    const g = make(svg, 'g', { 'data-node': b.key, 'data-role': node.kind === 'you' ? 'you' : 'agent', ...(node.state ? { 'data-state': node.state } : {}), 'aria-label': name });
+    const g = make(svg, 'g', { 'data-node': b.key, 'data-role': node.kind === 'you' ? 'you' : 'agent', ...(node.state ? { 'data-state': node.state } : {}), 'aria-label': b.label });
     make(g, 'rect', { class: 'node-box', x: b.x, y: b.y, width: b.w, height: b.h, rx: 6 });
     if (b.numbered) {
       for (const n of b.nums) make(g, 'text', { class: 'num', x: n.x, y: n.y, 'text-anchor': 'middle' }, n.text);
@@ -124,11 +121,10 @@ function build(host) {
 
   make(root, 'h2', {}, 'Why each one');
   const list = make(root, 'dl');
-  for (const node of D.nodes) {
-    if (!names.has(node.key)) continue;
-    const row = make(list, 'div', { 'data-detail': node.key });
-    make(row, 'dt', {}, names.get(node.key));
-    make(row, 'dd', {}, about(node));
+  for (const b of made.boxes) {
+    const row = make(list, 'div', { 'data-detail': b.key });
+    make(row, 'dt', {}, b.label);
+    make(row, 'dd', {}, about(byKey.get(b.key)));
   }
 
   explore();

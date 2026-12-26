@@ -6237,7 +6237,7 @@ export function createServer({
   async function diagram(id) {
     const plan = readPlan(appHome, id);
     if (!plan) throw new Error(`No quest ${id}.`);
-    const { members = {}, coordinator } = readMembers(appHome, id);
+    const { members = {}, coordinator } = readMembers(appHome, id) ?? {};
     const terminals = await listHcTerminals();
     const live = liveMapFrom(terminals);
     const posts = readPosts(appHome, id);
