@@ -153,8 +153,14 @@ let liftedFor = null;
 let framed = false; // a picture shows another view for a moment (moves.js): no lift there
 const down = new Set(); // where the person holds a press: a board's window, or 'shell'. Nothing moves under their hand
 const held = () => [...down].some((w) => w === 'shell' || frames().some((f) => f.contentWindow === w)); // a frame may be gone
+let taking = 0; // pictures and films being taken: the place was read, so no lift starts or ends meanwhile
+/** fn takes a picture or a film: no agent moves the view, a glide is at its end, and the lift waits until fn is done. */
+const steady = (fn) => turns.still(async () => {
+  camera.land(); taking++;
+  try { return await fn(); } finally { taking--; lifting(); }
+});
 function lifting() {
-  if (!tweaks || framed || held()) return;
+  if (!tweaks || framed || taking || held()) return;
   const b = tool === 'none' && !full && !moved.has(page) && tweaks.isOpen() && innerWidth < 724 && boards.get(playTarget());
   let y = 0;
   if (b && b.page === page && b.lbl) {
@@ -762,8 +768,7 @@ async function liveShot(ev) {
     let box = [0, 0, b.w, b.h];
     if (typeof id === 'string') { const r = await boards.ask(b, 'bbox', { id }, { pin: true, ms: 5000 }); if (!r) throw new Error('no rendered element with that id'); box = r.bbox; }
     else if (region) box = [region.x, region.y, region.w, region.h];
-    const scale = await turns.still(async () => {
-      camera.land(); // a lift on its way: the board's place is where it ends
+    const scale = await steady(async () => {
       const r = b.el.getBoundingClientRect(), s = r.width / b.w;
       // Whole pixels inside the board's edges: a half-covered edge pixel would blend in whatever is beside the board.
       const l = r.left + box[0] * s, t = r.top + box[1] * s, x = Math.ceil(l), y = Math.ceil(t);
@@ -796,13 +801,13 @@ async function liveView({ ref, fit, chrome, area }) {
   if (typeof ref !== 'string' || !/^[0-9a-f-]{36}$/.test(ref)) throw new Error('Bad shot ref');
   const shown = pills.pose();
   const take = async () => {
-    camera.land();
+    camera.land(); taking++;
     const hide = chrome === false ? hideChrome(true) : [];
     try {
       const W = innerWidth, H = innerHeight, k = Math.min(1, MAX_PX / (Math.max(W, H) * devicePixelRatio));
       await nativeShot(ref, { x: 0, y: 0, w: W, h: H }, Math.round(W * k));
       return { zoom: Math.round(camera.get().s * 1000) / 1000, page, runner: RUNNER };
-    } finally { for (const n of hide) n.style.visibility = ''; }
+    } finally { for (const n of hide) n.style.visibility = ''; taking--; lifting(); }
   };
   try { return await (fit || area ? turns.picture(area || boards.bounds(), take) : take()); } finally { shown(); }
 }
@@ -947,7 +952,7 @@ async function main() {
     },
     onPickChange: () => syncToolbar(),
     onTray: trayTurn,
-    pose: () => pills.pose(), still: (fn) => turns.still(fn),
+    pose: () => pills.pose(), still: steady,
   });
   pills = createPills({ view, boards, camera, page: shown, pageName: pageTitle, goTo,
     playing: () => (tool === 'none' && played.board && boards.get(played.board)) || null, whole: () => Boolean(full),

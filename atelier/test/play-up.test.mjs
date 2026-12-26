@@ -321,4 +321,75 @@ test("the board you play moves up", { skip: noChrome, timeout: 400000 }, async (
     const lifts = await v.ev("__lifts");
     assert.equal(lifts[0], "none", JSON.stringify(lifts.slice(0, 3)));
   });
+
+  /** Each native picture's rect, and where the board really stands 10 ms after it was asked for. In __at, what is done the moment one is asked for. */
+  const FILM = `(() => { const host = window.webkit.messageHandlers.atelierShell, post = host.postMessage; window.__film = [];
+    host.postMessage = (m) => { if (m.type === "snapshot") { const at = window.__at; window.__at = null; at?.();
+      setTimeout(() => __film.push([m.rect.y, Math.ceil(document.querySelector('.board[data-file="${A}"]').getBoundingClientRect().top)]), 10); } post(m); }; })();`;
+  const ann = { "x-atelier-agent": "ann", "x-atelier-program": "ann" };
+  const record = (r) => r.s.post("/__agent/record", { canvas: r.s.id, board: A, seconds: 2, runner: "live" }, ann);
+  /** Every picture was taken where the board was. */
+  const filmed = async (r, n = 1) => {
+    const got = await r.v.ev("__film.splice(0)");
+    assert.ok(got.length >= n && got.every(([rect, real]) => Math.abs(rect - real) <= 1 && Math.abs(rect - got[0][0]) <= 1), `[asked for, board]: ${JSON.stringify(got)}`);
+    return got[0][0];
+  };
+  /** The stand-in writes no picture file, so the agent is told that none came: the places asked for are what counts. */
+  const NONE = /did not arrive/;
+  const press = (sel) => `document.querySelector('${sel}').click()`;
+
+  for (const [how, before, act, lifts] of [
+    ["Tweaks opened", false, press("#tb-tweaks"), true],
+    ["Tweaks closed", true, press("#tb-tweaks"), false],
+    ["Stop", true, press('[data-tool="select"]'), false],
+  ]) await t.test(`${how} while an agent records: the film stays on the board, and the lift follows after`, async (t) => {
+    const r = await rig(t, canvas(), { before: FILM });
+    await r.play();
+    const was = await r.at();
+    if (before) await r.openTweaks();
+    const from = await r.at();
+    const out = record(r);
+    await until(() => r.v.ev("__film.length > 2"), "it films");
+    await r.v.ev(act);
+    assert.match((await out).error, NONE);
+    await filmed(r, 5);
+    const end = await r.at();
+    if (lifts) up(from, end, "lifted after it"); else same(end, was, "back after it");
+  });
+
+  await t.test("a recording asked for halfway through the glide films where the glide ends", async (t) => {
+    const r = await rig(t, canvas(), { before: FILM });
+    await r.play();
+    await r.toggle();
+    await until(() => r.v.ev(`document.getElementById("layer").getAnimations().length`), "it glides");
+    await r.v.ev(`(() => { const [a] = document.getElementById("layer").getAnimations(); a.pause(); a.currentTime = 100; })()`);
+    assert.match((await record(r)).error, NONE);
+    await r.v.ev(`document.getElementById("layer").getAnimations().forEach((a) => a.play())`);
+    const y = await filmed(r, 5);
+    assert.ok(Math.abs((await r.at()).y - y) <= 1, "that is where the board stands");
+    assert.equal(Math.round((await r.tw()).y - (await r.at()).b), 12);
+  });
+
+  for (const [what, ask] of [["a picture of a board", { board: A, runner: "live" }], ["a picture of the view", { view: true }]]) {
+    await t.test(`Tweaks closed while ${what} is taken: nothing moves until it is`, async (t) => {
+      const r = await rig(t, canvas(), { before: FILM });
+      const { was, now } = await r.lifted();
+      up(was, now, "it moves");
+      await r.v.ev(`window.__at = () => { document.getElementById("tb-tweaks").click(); window.__then = document.getElementById("layer").style.translate; }`);
+      await r.s.post("/__agent/shot", { canvas: r.s.id, ...ask }, ann);
+      assert.match(await r.v.ev("__then"), /px/, "still lifted while it is taken");
+      same(await r.at(), was, "and back after it");
+    });
+  }
+
+  await t.test("a recording that fails leaves no lift waiting", async (t) => {
+    const r = await rig(t, canvas(), { before: FILM });
+    await r.play();
+    await r.v.wheel(300, 90, 400, 0); // half of it off the screen
+    assert.match((await record(r)).error, /not fully on screen/);
+    await r.v.wheel(300, 90, -400, 0);
+    const was = await r.at();
+    await r.openTweaks();
+    up(was, await r.at(), "it lifts as ever");
+  });
 });
