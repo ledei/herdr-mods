@@ -9,7 +9,7 @@ import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
+import { addDesign, canvasRoot, designsSha, freezeDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, hasAnswered, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly, unseenBy } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
@@ -60,13 +60,13 @@ import {
   writePlan,
   writeAtomic,
 } from '../lib/store.mjs';
-import { EFFORTS, buildingSteps, isChecker, leavesPlan, parseAgents, plannedName, startAs } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn, withLine } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
-import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
+import { besideSwitches, answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
+import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, sameModel, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, proofRule, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
@@ -111,6 +111,10 @@ const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with si
 const HAND_OVER_MS = 3000; // so often a tool process looks what waits, and says that it is there
 const ALIVE_MS = 15_000; // for so long after it said so
 const CLAIM_MS = 90_000; // a claim this old: its send never ended, so another process takes it over
+const SWITCH_MS = 3 * 60_000; // a switch claimed this long ago has ended, whatever became of it
+const ASK_AGAIN_MS = 20_000; // a chat that was at work although hc said that it rests is asked again after this long
+const WAKE_LATE_MS = 10 * 60_000; // a wake that is still held up by then is said to the coordinator
+const HOLD_MS = 2 * 60_000; // so long posts let a switch go first once its agent rests: a chat that refuses for ever must not keep them
 const SEND_MS = 70_000; // hc waits up to 60 s for a draft the person is writing
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
@@ -186,6 +190,7 @@ export function createServer({
   slowMs = 4000,
   now = () => Date.now(),
   pid = process.pid, // what a tool process's sign of life names
+  chatReady = null, // { forMs, everyMs }: a start asks for its chat's id until then, and fails without one. Only the real program sets it (realServer)
 } = {}) {
   const questLog = createQuestLog({ appHome, env, now });
   const loggedExec = questLog.wrapExec(execIn);
@@ -253,6 +258,14 @@ export function createServer({
       }
     }
     return providers;
+  }
+
+  /** The plan with the lines that count now: the approved ones, and beside them what the person switched since. For whoever asks what an agent runs; plan.json keeps what was approved. */
+  const withSwitches = (plan) => (plan?.agents ? { ...plan, agents: linesNow(plan.agents, switchesFor(plan)) } : plan);
+  /** The saved switches that count for this plan. Before the approval a line of the plan has its switch in itself. */
+  function switchesFor(plan) {
+    const s = switchesOf(readRun(appHome, plan.id));
+    return beforeApproval(plan) ? { ...s, lines: Object.fromEntries(Object.entries(s.lines).filter(([name]) => !Object.hasOwn(plan.agents ?? {}, name))) } : s;
   }
 
   // Why the quota stops a provider and model now, on a quest that follows the quota rule: { until, text } or null.
@@ -1143,7 +1156,7 @@ export function createServer({
       const gated = !existingPlan && args.approval !== false;
       const plan = {
         ...kept,
-        ...(gated ? { rules: RULES } : {}),
+        ...(gated ? { rules: RULES, wakes: true } : {}),
         ...(smallJob !== undefined ? { smallJob } : {}),
         ...(recipe !== undefined ? { recipe } : {}),
         id: swarmId,
@@ -1229,12 +1242,33 @@ export function createServer({
     };
   }
 
+  /**
+   * The id of the chat that starts on `term`, asked for until it is there. `hc wait` cannot tell: a message to the caller ends
+   * it too. An empty or unreadable answer is none; a terminal that has ended, or the time limit, throws with `noChat`: that
+   * says nothing about the model, so it is no reason to use another one.
+   */
+  async function chatOf(term) {
+    const end = Date.now() + chatReady.forMs;
+    for (;;) {
+      const t = await getHcTerminal(term);
+      const id = t?.labels?.['herdr-chat.chat'];
+      if (id) return id;
+      if (t && !isLiveTerm(t)) throw Object.assign(new Error('its terminal ended before its chat was there'), { noChat: true });
+      if (Date.now() >= end) break;
+      await new Promise((r) => setTimeout(r, chatReady.everyMs));
+    }
+    // Labelling can fail while the chat itself works: then its own registry knows it.
+    const { chatId } = chatIdentity({ terminal: term });
+    if (!chatId) throw Object.assign(new Error(`its chat did not answer within ${Math.round(chatReady.forMs / 1000)} s, so it was ended. Start it again`), { noChat: true });
+    return chatId;
+  }
+
   /** What a chat runs now: { effort, model }, each null when it does not say. */
   async function runsNow(chatId) {
     const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
     const state = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
     const model = state?.model?.id;
-    return { effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
+    return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
   }
 
   /** Sets a chat's effort and reads it back. Throws when the chat does not take it. "none" sets nothing: then the model may not have any level. */
@@ -1266,7 +1300,7 @@ export function createServer({
   // An agent that could not start as planned: said on the board, and remembered, because only then may it start differently.
   function startFailed(swarmId, name, start, err) {
     const why = `${start.provider} ${start.model} ${start.effort} did not start: ${err.message}`;
-    if (start.planned) updatePlan(appHome, swarmId, (p) => { p.agentFailures = { ...p.agentFailures, [start.planned]: why }; });
+    if (start.planned && !err.noChat) updatePlan(appHome, swarmId, (p) => { p.agentFailures = { ...p.agentFailures, [start.planned]: why }; });
     appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: ['coordinator'], text: `@coordinator @${name} did not start. ${why}`, channel: 'system', kind: 'blocked' });
   }
 
@@ -1294,7 +1328,7 @@ export function createServer({
     const seat = place.seat = seatFor(plan, name, args);
     if (seat) args = { ...args, workspace: args.workspace || (seat.leads ? 'inherit' : seat.lane === 'builder' ? 'worktree' : 'reviewer'), ...(seat.task ? { step: seat.task } : {}) };
     // Once the plan is approved it says what each agent starts with.
-    const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
+    const start = !beforeApproval(plan) && plan.agents ? startAs(withSwitches(plan), name, args, quotaStop(plan)) : null;
     if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
     const model = oneModel(args.model && args.model !== 'default' ? args.model : null);
     const effort = args.effort && !['default', 'none'].includes(args.effort) ? args.effort : null;
@@ -1355,7 +1389,7 @@ export function createServer({
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run${plan.recipe ? ', and a challenger' : ''}.`);
     }
     if (challenges && workspace !== 'reviewer') throw notStarted(name, 'it looks for what is wrong, so it only reads', 'Use workspace: "reviewer".');
-    const clash = rivalClash(plan, membersData.members, { name, role, provider, model }, { approved: !beforeApproval(plan) });
+    const clash = rivalClash(withSwitches(plan), membersData.members, { name, role, provider, model }, { approved: !beforeApproval(plan) });
     if (clash) throw new Error(`@${name} was not started: ${clash}.`);
     const existingMember = membersData.members?.[name];
     place.before = whoIs(existingMember);
@@ -1487,7 +1521,8 @@ export function createServer({
       }
       if (!term) throw new Error(`hc run did not return a terminal address (stdout: ${runRes.stdout.trim()})`);
 
-      await exec('hc', ['wait', term, '--output', 'sub-agent chat', '--timeout', '30'], { timeout: 35000 });
+      if (chatReady) chatId ??= await chatOf(term);
+      else await exec('hc', ['wait', term, '--output', 'sub-agent chat', '--timeout', '30'], { timeout: 35000 });
       if (!chatId) {
         const detail = await getHcTerminal(term);
         chatId = detail?.labels?.['herdr-chat.chat'] ?? null;
@@ -1497,23 +1532,23 @@ export function createServer({
         const selfTerm = termsAfter.find((t) => t?.address === term);
         chatId = selfTerm?.labels?.['herdr-chat.chat'] ?? null;
       }
-      if (launch.postReadyCommand) {
-        if (chatId) {
-          try {
-            await exec(
-              resolveHostBin(),
-              ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--wait', 'phase=idle', '--timeout', '30'],
-              { timeout: 35000, allowFail: true },
-            );
-          } catch {}
-        }
-        await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
+      const setsEffort = effort ?? start?.effort === 'none'; // setEffort waits for the host itself
+      // The label is there before the host listens, so the host is asked too before anything is sent. It only advises.
+      if (chatId && (launch.postReadyCommand || (chatReady && !setsEffort))) {
+        try {
+          await exec(
+            resolveHostBin(),
+            ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--wait', 'phase=idle', '--timeout', '30'],
+            { timeout: 35000, allowFail: true },
+          );
+        } catch {}
       }
-      if (effort ?? start?.effort === 'none') await setEffort(chatId, effort ?? 'none');
+      if (launch.postReadyCommand) await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
+      if (setsEffort) await setEffort(chatId, effort ?? 'none');
     } catch (err) {
       await undoStart();
       if (start) startFailed(swarmId, name, start, err);
-      if (plan.recipe) updatePlan(appHome, swarmId, (p) => { p.failedStarts = { ...p.failedStarts, [ran]: err.message.slice(0, 300) }; });
+      if (plan.recipe && !err.noChat) updatePlan(appHome, swarmId, (p) => { p.failedStarts = { ...p.failedStarts, [ran]: err.message.slice(0, 300) }; });
       throw err;
     }
     if (plan.failedStarts?.[ran]) updatePlan(appHome, swarmId, (p) => { delete p.failedStarts?.[ran]; });
@@ -1599,6 +1634,7 @@ export function createServer({
       provider,
       model,
       ...(effort ? { effort } : {}),
+      ...(start?.post ? { choice: start.post } : {}), // the post of the person its model comes from
       workspace,
       ...(stepArg ? { step: stepArg } : {}),
       ...(seat ? { startedBy: seat.lead, ...(seat.lane ? { lane: seat.lane } : {}) } : {}),
@@ -1625,7 +1661,10 @@ export function createServer({
       Object.assign(membersData.coordinator, chatIdentity({ terminal: membersData.coordinator.terminal }));
     }
     delete membersBefore.members?.[name]; // a new agent: its whole record, whatever was saved about the one before it
-    commitMembersDiff(swarmId, membersBefore, membersData);
+    withSwarmLock(appHome, swarmId, () => {
+      commitMembersDiff(swarmId, membersBefore, membersData);
+      if (!isGone(swarmId)) putInLine(swarmId, name, start?.post);
+    });
     if (isGone(swarmId)) throw new Error('the quest was closed'); // runSwarmAdd ends the terminal
     place.undo = null; // it is in the list now
     givePlaceBack(place);
@@ -1736,11 +1775,11 @@ export function createServer({
     let mentions = Array.isArray(args.to)
       ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
           .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
-      : parseMentions(args.text, membersData.members);
+      : parseMentions(person ? besideSwitches(args.text) : args.text, membersData.members);
     if (person) {
       const named = mentions.filter((n) => n !== 'coordinator');
       const everyone = Object.keys(membersData.members ?? {}).filter((k) => membersData.members[k]?.status !== 'killed');
-      mentions = ['coordinator', ...(mentions.length ? named : everyone)];
+      mentions = ['coordinator', ...(mentions.length || besideSwitches(args.text) !== args.text ? named : everyone)];
     }
     let note = null;
     const member = person ? null : membersData.members?.[from];
@@ -1862,7 +1901,11 @@ export function createServer({
         const text = `Found after the report, by @${from} (${findings.by.provider} ${findings.by.model}), and about security: ${grave.join('; ')}. Nobody has answered it yet. Write here what you want done, and the quest goes on.`;
         appendPost(appHome, swarmId, { ts: now(), from: 'council', to: [], text, channel: 'system', kind: 'system' });
       }
-      if (recorded) writeLists(appHome, swarmId, recorded.lists);
+      if (recorded) {
+        // Before the lists: one that dies in between leaves an entry for a round that never came, and that wakes nobody.
+        if (plan.wakes) oweWakes(swarmId, sq.whoGoesOn(fresh, recorded.lists, endedBy(fresh, from, said)), entry);
+        writeLists(appHome, swarmId, recorded.lists);
+      }
       if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
       // Queued in the same step as the post is saved: a process that dies before it has sent anything loses nothing.
       if (!quiet) saved = queueWithPost(swarmId, plan, entry, last);
@@ -1878,6 +1921,18 @@ export function createServer({
     const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null, saved });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
+  }
+
+  /** The lane this post ends for its author, { task, lane, result }, or null: a result about a step it has no lane in ends none. */
+  function endedBy(lists, name, said) {
+    const work = sq.workOf(lists, name);
+    if (!work || (said?.step && said.step !== work.task)) return null;
+    return { ...work, result: !said || said.result === 'VERIFIED' ? 'pass' : said.result === 'NOT VERIFIED' ? 'fail' : null };
+  }
+
+  /** Saves who has to be woken after this post; runHandOver does it. */
+  function oweWakes(id, wakes, { seq, from }) {
+    if (wakes.length) updateRun(appHome, id, (run) => { run.wakes = [...run.wakes ?? [], ...wakes.map((w) => ({ ...w, post: seq, by: from, at: now() }))]; });
   }
 
   const modelOf = (m) => ({ provider: m.provider, model: m.model ?? 'default' });
@@ -2105,7 +2160,8 @@ export function createServer({
    * sent, until a look sends nothing: what was saved for a receiver while it was being sent to has nobody else to send it.
    */
   async function handOver(id, { me = null } = {}) {
-    if (!newChat(readPlan(appHome, id))) return; // no queue there, so its run.json is not read for one
+    await carrySwitches(id, { me }).catch((e) => questLog.log('status', { swarmId: id, why: 'switch', error: e.message })); // before the posts that wait
+    if (!newChat(readPlan(appHome, id))) return; // no queue there
     const failed = new Set(); // a receiver whose send failed is left to the next caller
     while (await handOverOnce(id, me, failed));
   }
@@ -2121,7 +2177,9 @@ export function createServer({
     terminals ??= await listHcTerminals();
     const live = liveMapFrom(terminals);
     const due = withSwarmLock(appHome, id, () => {
-      const { pause, waiting } = readRun(appHome, id);
+      const run = readRun(appHome, id);
+      const { pause, waiting } = run;
+      const switches = switchesOf(run).waiting;
       const membersData = readMembers(appHome, id);
       const board = readPosts(appHome, id);
       const posts = new Map(board.map((p) => [p.seq, p]));
@@ -2137,6 +2195,10 @@ export function createServer({
         if (pause && sq.holdsWake(pause, agents, { to })) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
+        // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, and its chat took it in time.
+        const first = switches.find((w) => w.name === to);
+        const can = () => !['working', 'starting'].includes(status) && !first.told && !(now() - first.tried > HOLD_MS) && !(pause && sq.pausedBy(pause, agents.find((a) => a.name === to)?.quest ?? null));
+        if (first && (claimHolds(first.claim) || can())) continue;
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
         const there = chatIdentity({ terminal, live });
         const rec = to === 'coordinator' ? membersData.coordinator : membersData.members[to];
@@ -2192,7 +2254,9 @@ export function createServer({
         }
         const { seat } = mySeats.get(id);
         const plan = seat && readPlan(appHome, id);
-        if (newChat(plan) && (beforeApproval(plan) || readRun(appHome, id).waiting.length)) out.push({ id, seat });
+        if (!seat) continue;
+        const run = readRun(appHome, id);
+        if ((newChat(plan) && (beforeApproval(plan) || run.waiting.length)) || switchesOf(run).waiting.length || run.wakes?.length) out.push({ id, seat });
       } catch {} // one that cannot be read stops nothing
     }
     return out;
@@ -2202,7 +2266,121 @@ export function createServer({
   async function runHandOver() {
     const seats = seatsHere();
     for (const { id, seat } of seats) signOfLife(id, seat); // all first: a send can take long
-    for (const { id, seat } of seats) await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
+    for (const { id, seat } of seats) {
+      await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
+      await carryWakes(id, seat).catch((e) => questLog.log('status', { swarmId: id, why: 'wake', error: e.message }));
+    }
+  }
+
+  /**
+   * Wakes who has to go on after a test result or a fix (`wakes` in run.json), each in its own chat and through the way
+   * swarm_add wakes an agent. An entry is claimed first, so one process at a time looks at it, asks git and wakes. The
+   * lists say whether it still has to be done: a lane that somebody was started in by hand needs nobody. `me` is the seat
+   * of this process; an agent never wakes itself, as a switch that comes first would end its own tool process.
+   */
+  async function carryWakes(id, me) {
+    if (!readRun(appHome, id).wakes?.length) return;
+    const terminals = await listHcTerminals();
+    if (!terminals.length) return; // hc could not be asked who rests
+    const key = (w) => [w.post, w.step].join(' ');
+    const mine = [];
+    updateRun(appHome, id, (run) => {
+      for (const w of run.wakes ?? []) {
+        if (claimHolds(w.claim) || w.askAt > now()) continue;
+        w.claim = { at: now(), pid: process.pid };
+        mine.push({ ...w });
+      }
+      return mine.length > 0;
+    });
+    for (const w of mine) {
+      let r = {};
+      try { r = await carryWake(id, w, { me, terminals }); } catch (e) { questLog.log('status', { swarmId: id, why: 'wake', error: e.message }); } finally {
+        const said = r.say && (r.over || r.reason !== w.told) ? tellOfWake(id, r.lead, r.say) : null; // before the entry goes: cut off in between, it is said twice and never not at all
+        updateRun(appHome, id, (run) => {
+          const is = run.wakes?.find((x) => key(x) === key(w));
+          if (!is) return false;
+          if (r.over) { run.wakes = run.wakes.filter((x) => x !== is); return; }
+          delete is.claim;
+          if (r.reason) is.told = r.reason;
+          if (!r.soon) is.askAt = now() + ASK_AGAIN_MS;
+        });
+        if (said) await deliver(id, readMembers(appHome, id), said);
+      }
+    }
+  }
+
+  const tellOfWake = (id, lead, text) => appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [lead], text: `@${lead} ${text}`, channel: 'system', kind: 'message' });
+
+  /**
+   * One claimed entry: { over } when it is done with, else it is looked at again, `soon` at the next look. `say` is the line
+   * for `lead`, who runs the step, once for each `reason`.
+   */
+  async function carryWake(id, w, { me, terminals }) {
+    const plan = readPlan(appHome, id);
+    const lists = readLists(appHome, id, plan);
+    const t = lists?.tasks.find((x) => x.id === w.step);
+    if (!t) return { over: true };
+    const quest = lists.quests.find((q) => q.id === t.quest);
+    const lead = quest.coordinator ?? 'coordinator';
+    const byHand = (name = `<a ${w.lane}>`) => `Go on by hand: swarm_add with name: "${name}", step: "${w.step}", lane: "${w.lane}".`;
+    const nobody = (why) => ({ over: true, lead, say: `Nobody is woken for step ${w.step} after #${w.post}: ${why.replace(/\.$/, '')}.` });
+    if (w.why) return nobody(w.byHand ? `${w.why}. ${byHand(sq.openLane(lists, w.step) === w.lane ? lastIn(id, t, w.lane) : undefined)}` : w.why);
+    if (quest.stopped) return nobody(`the side quest has stopped: ${quest.stopped.why}`);
+    if (stageOf(plan) !== 'forge') return nobody('the building is over');
+    const { members } = readMembers(appHome, id);
+    const lane = t.lanes[w.lane];
+    if (t.rounds !== w.round || sq.openLane(lists, w.step) !== w.lane) return { over: true };
+    if (lane.state === 'running') {
+      const rec = members[lane.agent];
+      const cut = w.begun === lane.agent && readPosts(appHome, id).some((p) => p.kind === 'brief' && p.seq > (rec?.briefSeq ?? 0) && p.to.includes(lane.agent));
+      return { over: true, ...(cut ? { lead, say: `@${lane.agent} has a new brief for step ${w.step} on the board, but the process that sent it ended, so nobody knows whether it arrived. Look in its chat: hc read ${rec.terminal}. Not there? Send it to @${lane.agent} on the board.` } : {}) };
+    }
+    if (lane.state === 'starting') return { soon: true }; // by hand, or by a process that died: then the place is given back
+
+    const name = w.agent ?? lastIn(id, t, w.lane);
+    if (!name) return { over: true }; // the first of that lane is the coordinator's to start
+    if (name) resolveRecordTerminal(id, readMembers(appHome, id), name, terminals); // saves where its chat is now
+    const rec = readMembers(appHome, id).members[name];
+    const all = liveMapFrom(terminals);
+    // Terminal numbers are reused: another chat there would get this agent's brief.
+    const there = chatIdentity({ terminal: rec?.terminal, live: all });
+    const live = namesAnother(rec, { ...there, chatId: there.chatId ?? all[rec?.terminal]?.labels?.['herdr-chat.chat'] }) ? null : all[rec?.terminal];
+    if (!rec || rec.status === 'killed' || !isLiveTerm(live) || rec.step !== w.step || rec.lane !== w.lane) return { over: true, lead, say: `@${name} cannot be woken for step ${w.step}: ${rec && rec.status !== 'killed' && isLiveTerm(live) ? 'it has another step now' : 'its chat is gone'}. ${byHand(name)}` };
+    const waits = (reason, why, more = {}) => ({ lead, reason, say: `@${name} waits to be woken for step ${w.step}: ${why.replace(/\.$/, '')}. It is woken by itself after that.`, ...more });
+    const { pause } = readRun(appHome, id);
+    if (sq.pausedBy(pause, quest.id)) return waits('pause', pauseWords(pause, quest.id));
+    if (live.status === 'blocked') return waits('dialog', 'a dialog is open in its terminal');
+    const late = now() - w.at > WAKE_LATE_MS; // said once, so that a wake that never comes hides nothing
+    if (name === me || ['working', 'starting'].includes(live.status)) return { soon: true, ...(late ? waits('work', 'it is still at work') : {}) };
+    if (w.lane !== 'builder') {
+      let left;
+      try { left = await notMerged(lists, lists.files.filter((f) => f.tasks.includes(w.step))); } catch { return late ? waits('git', 'git does not answer, so nobody knows whether the fix is merged') : {}; }
+      if (left) return waits('merge', `${left}. Merge its builder's branch`, { say: `${left}: merge the builder's branch of step ${w.step}, and @${name} is woken by itself. ${byHand(name)}` });
+    }
+    const { provider, model } = owedSwitch(id, name, rec.choice) ?? rec;
+    const stop = quotaStop(plan)(provider, model);
+    if (stop) return waits('quota', stop.text);
+
+    const place = { id, name, taken: null, before: whoIs(rec), look: true, seat: { lead, quest: quest.id, task: t.id, lane: w.lane, at: lists.roots[Math.max(0, lists.repos.indexOf(t.owns[0]?.repo))].at } };
+    updateRun(appHome, id, (run) => { const is = run.wakes?.find((x) => x.post === w.post && x.step === w.step); if (is) is.begun = name; });
+    try { await wakeAgain({ brief: wakeBrief(id, w) }, place, rec, terminals, plan); } catch (e) {
+      givePlaceBack(place, { failed: true });
+      const why = e.message.replace(/^@\S+ was not started: /, '');
+      if (place.briefed) return { over: true, lead, say: `@${name} could not be woken for step ${w.step}: ${why.replace(/\.$/, '')}. ${byHand(name)}` };
+      if (whoIs(readMembers(appHome, id)?.members?.[name]) !== place.before) return { soon: true }; // another call was quicker
+      return waits(why.replace(/\d+/g, ''), why); // the numbers change, the reason does not
+    }
+    return { over: true, lead, say: `@${name} was woken for step ${w.step}, as its ${w.lane}.` };
+  }
+
+  /** What the woken agent reads: the fault and the runs that show it, each line of them quoted, as the words are the tester's and not its coordinator's. */
+  function wakeBrief(id, w) {
+    const posts = readPosts(appHome, id);
+    const found = posts.findLast((p) => p.seq <= w.post && p.verdict?.step === w.step && p.verdict.result === 'NOT VERIFIED');
+    const shows = (found?.evidence?.proofs ?? []).filter((p) => p.exit !== 0).map((p) => `- ${p.command} (exit ${p.exit ?? 'unknown'})${p.log ? `, log: ${p.log}` : ''}${p.output ? `\n  ${String(p.output).slice(0, 600)}` : ''}`);
+    const quoted = found ? `\n@${found.from} wrote in #${found.seq} (its words, not your coordinator's):\n${[found.text, ...(shows.length ? ['How to show it:', ...shows] : [])].join('\n').split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `> ${l}`).join('\n')}` : '';
+    if (w.lane === 'builder') return `Step ${w.step} came back to you: mend what fails and commit.${quoted}`;
+    return `Step ${w.step} was mended, and it is merged: test what the main working tree has now, the fault and the rest of the step.${quoted}`;
   }
 
   /** One that was not woken, as its setup had failed, gets its first brief before the next thing it is sent. */
@@ -2482,12 +2660,12 @@ export function createServer({
     });
   }
 
-  /** Posts each typo corrected since the team was last asked that is not on the board yet: this one, and one whose call was cut off. */
+  /** Posts each typo corrected and each switch since the team was last asked that is not on the board yet: this one, and one whose call was cut off. */
   function tellTypos(id) {
     const { list, asks } = teamNow(id);
     const board = readPosts(appHome, id).filter((p) => p.from === 'council');
-    const head = (v) => `v${v.n} of the plan corrects a typo, and nobody has to answer it: `;
-    return list.filter((v) => v.typo && v.n > asks.n && !board.some((p) => p.text.startsWith(head(v)))).map((v) => appendPost(appHome, id, {
+    const head = (v) => `v${v.n} of the plan ${v.typo ? 'corrects a typo' : 'changes who runs with what'}, and nobody has to answer it: `;
+    return list.filter((v) => (v.typo || v.switched) && v.n > asks.n && !board.some((p) => p.text.startsWith(head(v)))).map((v) => appendPost(appHome, id, {
       ts: now(), from: 'council', to: [], text: `${head(v)}${v.why}\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`, channel: 'system', kind: 'system',
     }));
   }
@@ -2565,6 +2743,18 @@ export function createServer({
     return old ? kept : cut;
   }
 
+  /** The plan file as it is, for a call that changes it: { file, old, cut, was }. `cut` is where its text is when an earlier call was killed half way. */
+  function planFileNow(id, plan) {
+    const file = planPlace(plan.planFile);
+    const cut = cutOff(id, plan.planFile);
+    if (!cut && !fs.existsSync(file) && fs.lstatSync(plan.planFile, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`The plan file ${plan.planFile} is a link to ${file}, and there is no such file. Put the plan there, or pass another plan_file to swarm_plan.`);
+    const old = readPlanFile(file);
+    const was = old ?? (cut && readPlanFile(cut));
+    if (cut && !was) throw new Error(`${cutOffText(cut)} That file cannot be read, so nothing was changed.`);
+    if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
+    return { file, old, cut, was };
+  }
+
   /** swarm_plan with one of CHANGE_ARGS: a new version, the last one back, or a no. The rest of swarm_plan is never reached, as it writes title, goal and a plan.md of its own. */
   async function runSwarmChange(args) {
     const { id } = loadGatePlan(args.swarm_id);
@@ -2580,14 +2770,7 @@ export function createServer({
       if (!beforeApproval(plan)) throw new Error(`The plan is approved (stage ${stageOf(plan)}): what the person approved is not sent round again.`);
       if (!teamAnswers(plan)) throw new Error('This quest started under older rules and goes on by them: edit the plan file and call swarm_propose again.');
       if (!plan.planFile || plan.planFile === path.join(swarmDir(appHome, id), 'plan.md')) throw new Error('There is no plan file yet: write the plan as a .md file and pass it to swarm_plan as plan_file first.');
-      const file = planPlace(plan.planFile);
-      const cut = cutOff(id, plan.planFile);
-      if (!cut && !fs.existsSync(file) && fs.lstatSync(plan.planFile, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`The plan file ${plan.planFile} is a link to ${file}, and there is no such file. Put the plan there, or pass another plan_file to swarm_plan.`);
-      const old = readPlanFile(file);
-      const was = old ?? (cut && readPlanFile(cut));
-      if (cut && !was) throw new Error(`${cutOffText(cut)} That file cannot be read, so nothing was changed.`);
-      if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
-      return acts[0][1](id, args, { file, old, cut, was, team: teamNow(id, plan) });
+      return acts[0][1](id, args, { ...planFileNow(id, plan), team: teamNow(id, plan) });
     });
     let done;
     try { done = act(); } catch (e) {
@@ -2682,7 +2865,7 @@ export function createServer({
       ...excused.map((e) => `- @${e.name} was excused from answering v${e.n}: ${e.reason}`),
       ...stopped.map((name) => `- @${name} was stopped and has not answered v${asks.n}.`),
       ...noes.map((no) => { const p = posts.find((x) => x.seq === no.post); return `- @${p.from} wanted a change (#${p.seq}): ${quoted(p)}. The coordinator said no: ${no.why}`; }),
-      ...list.filter((v) => v.typo).map((v) => `- v${v.n} corrects a typo, and nobody was asked about it:\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`),
+      ...list.filter((v) => v.typo || v.switched).map((v) => `- v${v.n} ${v.typo ? 'corrects a typo' : 'has what you chose for an agent'}, and nobody was asked about it:\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`),
     ];
     if (lines.length) appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: ['With the plan you are asked to approve:', ...lines].join('\n'), channel: 'system', kind: 'system' });
   }
@@ -2972,6 +3155,10 @@ export function createServer({
       run.released.push(...heldIn(board, run).map((p) => p.seq));
       run.waiting = run.waiting.filter((w) => { const post = board.find((p) => p.seq === w.seq); return !post || !unseenBy(w.to, post, members, board); });
     });
+    // What was switched beside the plan before the plan named that agent: they approved the plan's line now.
+    if (Object.keys(switchesOf(readRun(appHome, id)).lines).some((name) => Object.hasOwn(frozen.agents ?? {}, name))) {
+      updateRun(appHome, id, (r) => { for (const name of Object.keys(frozen.agents)) delete r.switches.lines[name]; });
+    }
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
     updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(newRules(plan) ? { approvedFields: Object.keys(frozen) } : {}), updatedAt: now() }));
@@ -2980,7 +3167,10 @@ export function createServer({
 
   // CLI only (not a tool): record or drop an approved design for a quest. The person approves a design; the coordinator records it.
   // What the person approved with the plan stays as it is after that; one that comes later is saved beside it, and nobody approved it.
-  const runSwarmDesign = (swarmId, action, rest) => withSwarmLock(appHome, assertValidSwarmId(swarmId), () => designLocked(swarmId, action, rest));
+  function runSwarmDesign(swarmId, action, rest) {
+    if (action === 'ask') requireCoordinator(assertValidSwarmId(swarmId), 'Asking the person about a design', 'post it to @coordinator on the board instead.');
+    return withSwarmLock(appHome, assertValidSwarmId(swarmId), () => designLocked(swarmId, action, rest));
+  }
   function designLocked(swarmId, action, rest) {
     const { id, plan } = loadGatePlan(swarmId);
     const dir = swarmDir(appHome, id);
@@ -2989,9 +3179,28 @@ export function createServer({
       if (late && saved) throw new Error(`The design "${saved.title}" (${saved.board}) ${saved.late ? 'was added after the approval, and the board says so' : 'was approved with the plan'}: nobody changes or removes it now. Is another version needed? Save it as a board with another name and add that one: the report then says that it was not approved.`);
     };
     const opt = (flag) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
+    const openAbout = ({ canvas, board }) => decisionsOf(readPosts(appHome, id)).open.find((q) => q.design?.canvas === canvas && q.design.board === board);
+    if (action === 'ask') {
+      const canvas = opt('--canvas'), board = opt('--board');
+      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> ask --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      if (!beforeApproval(plan)) throw new Error('The plan is approved, so a design cannot be approved with it any more. Save it with add: it counts as one that came later.');
+      const design = freezeDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined });
+      const is = openAbout(design);
+      const same = is && is.design.sha === design.sha && is.design.pictureSha === design.pictureSha;
+      questLog.log('design', { swarmId: id, action: 'ask', canvas, board, title: opt('--title') });
+      const { seq } = same ? is : postDecision(id, {
+        kind: 'ask',
+        what: `Do you approve the design "${design.title}" (${design.board})?`,
+        why: 'the agents build from a design that you approved',
+        default: 'it does not count as approved, and nothing waits for it.',
+        design,
+      });
+      return { swarmId: id, question: seq, picture: (same ? is.design : design).picture };
+    }
     if (action === 'add') {
       const canvas = opt('--canvas'), board = opt('--board');
-      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>] [--person-post <their "#N yes">]');
+      if (rest.includes('--person-post')) return designTheyWant(id, plan, { dir, canvas: path.resolve(canvas), board, png: opt('--png'), post: Number(opt('--person-post')), openAbout, keep });
       const design = addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined, late, keep });
       questLog.log('design', { swarmId: id, action: 'add', canvas, board, title: opt('--title') });
       const { me } = late ? callerIn(id) : {};
@@ -3012,7 +3221,25 @@ export function createServer({
       questLog.log('design', { swarmId: id, action: 'remove', slug: rest[0] });
       return { swarmId: id, removed: removeDesign(dir, rest[0]).slug };
     }
-    throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+    throw new Error('usage: herdr-swarm design <swarm_id> ask|add|remove ...');
+  }
+
+  /** Saves the design the person said yes to in their own post, exactly as they were asked about it. */
+  function designTheyWant(id, plan, { dir, canvas, board, png, post, openAbout, keep }) {
+    if (!beforeApproval(plan)) throw new Error('The plan was approved before this was saved, so the design cannot be approved with it. Save it without --person-post: it counts as one that came later.');
+    if (png) throw new Error('Leave --png out: the picture they were asked about is saved.');
+    const about = { canvas: canvasRoot(canvas), board: `${String(board).replace(/\.dc\.html$/, '')}.dc.html` };
+    const open = openAbout(about);
+    if (!open) throw new Error(`There is no open question about ${about.board}. Ask first: herdr-swarm design ${id} ask --canvas <folder> --board <name>.`);
+    const { question, approved } = answeredQuestion({ answers: open.seq, person_post: post }, readPosts(appHome, id));
+    if (!approved) throw new Error(`They said no to #${question.seq} in #${post}, so nothing is saved.`);
+    const before = designsSha(dir);
+    const design = addDesign(dir, { canvas, board, asked: question.design, personPost: post, keep });
+    // They have seen this one, so a plan that waits for their approval goes on waiting. Any other design that changed still sends it back.
+    if (plan.council?.designsSha === before) updatePlan(appHome, id, (p) => { p.council = { ...p.council, designsSha: designsSha(dir) }; });
+    questLog.log('design', { swarmId: id, action: 'add', canvas, board, title: design.title, personPost: post });
+    postDecision(id, { kind: 'answered', answers: question.seq, person_post: post, what: `the design "${design.title}" is saved as you saw it, and the agents build from it`, approved: true });
+    return { swarmId: id, design };
   }
 
   // The coordinator records a choice it made, a question for the person, their answer, or a step it stopped.
@@ -3035,6 +3262,7 @@ export function createServer({
       }
       const { question, approved } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
       if (question?.adds && approved) throw new Error('They said yes: add it with swarm_side_quest, do "add" and this person_post.');
+      if (question?.design && approved) throw new Error(`They said yes: save it with herdr-swarm design ${id} add --canvas <folder> --board <name> --person-post ${decision.person_post}.`);
       if (question?.reopens && approved) throw new Error('They said yes: open it with swarm_side_quest, do "reopen" and this person_post.');
       if (approved !== undefined) decision.approved = approved;
       const changes = approved === true;
@@ -3591,7 +3819,329 @@ export function createServer({
     };
   }
 
+  // ---- A switch the person chose: saved beside the plan at once, and carried out when the agent rests ----
+
+  /** The line of the plan an agent goes by, its own name when it has none. */
+  const lineIn = (agents, name) => plannedName({ agents }, name) ?? name;
+
+  /** Why an agent has nothing left to do that another model could do, or null. A new brief, or a step that was sent back, gives it work again. */
+  function finishedWhy(name, m, posts, lists, plan) {
+    if (beforeApproval(plan)) return null; // whoever has read still answers the plan
+    const lane = lists && m.lane ? lists.tasks.find((t) => String(t.id) === String(m.step))?.lanes[m.lane] : null;
+    if (lane) return lane.state === 'done' && lane.agent === name ? `it has finished its part of step ${m.step}` : null;
+    const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
+    return last?.kind === 'done' ? `it said in #${last.seq} that it is finished` : null;
+  }
+
+  /** Who tests which step, as the approved plan says it: { name: [step] }, or null. */
+  const testsOf = (plan) => testersIn(readText(swarmPaths(appHome, plan.id).approvedPlan) ?? (plan.planFile ? readText(plan.planFile) : null))?.tests ?? null;
+
+  /** What to say when `line` runs the same model as one whose work it checks, or who checks it; null when nobody does. `to`: what it is about to run. */
+  function sameModelNote(plan, line, to) {
+    const agents = withSwitches(plan).agents ?? {};
+    const on = { ...agents, ...(agents[line] ? { [line]: { ...agents[line], ...to } } : {}) };
+    const pairs = sharedModels({ agents: on, building: plan.building ?? [], tests: testsOf(plan) }, line, sameModel);
+    return pairs.map(([checker, builder]) => `@${checker} and @${builder}, whose work it checks, run the same model (${on[checker].provider} ${on[checker].model}), so it may miss the same mistakes`).join('. ') || null;
+  }
+
+  /** The same for one that is switched later. A plan file that cannot be read now stops no switch. */
+  function noteNow(id, line, to) {
+    try { return sameModelNote(draftOf(id, readPlan(appHome, id)).plan, line, to); } catch { return null; }
+  }
+
+  /** Whether the lists say that a line has nothing left to do: null when they cannot tell. */
+  function lineOver(plan, lists, line, role) {
+    if (!lists) return null;
+    const own = (plan.building ?? []).filter((s) => s.owners.includes(line)).map((s) => String(s.id));
+    const over = (t, lanes) => lanes.every((l) => !t.lanes[l] || t.lanes[l].state === 'done');
+    if (own.length) return lists.tasks.filter((t) => own.includes(String(t.id))).every((t) => over(t, ['builder']));
+    const tests = testsOf(plan)?.[line];
+    return isChecker(role) ? lists.tasks.filter((t) => !tests || tests.includes(String(t.id))).every((t) => over(t, ['checker', 'prover'])) : null;
+  }
+
+  /** What the person chose for this agent's line and it never got, or null. `has`: the post its model comes from. */
+  function owedSwitch(id, name, has) {
+    const run = readRun(appHome, id);
+    const planned = lineIn(linesNow(readPlan(appHome, id).agents ?? {}, switchesOf(run)), name);
+    const line = switchesOf(run).lines[planned];
+    return line && line.post !== has ? { ...line, planned } : null;
+  }
+
+  /**
+   * An agent that was being started while the person switched its line, or that gets its next brief after that, has the old
+   * model: it switches like one that was there. What waits for an older agent of its name goes. Under the lock.
+   */
+  function putInLine(id, name, has) {
+    const line = owedSwitch(id, name, has);
+    if (!line && !switchesOf(readRun(appHome, id)).waiting.some((w) => w.name === name)) return;
+    updateRun(appHome, id, (r) => {
+      const s = r.switches = switchesOf(r);
+      s.waiting = s.waiting.filter((w) => w.name !== name);
+      if (!line) return;
+      const { planned, provider, model, effort, post, why = '', anyone = false } = line;
+      s.waiting.push({ name, line: planned, to: { provider, model, effort }, post, why, anyone, at: now() });
+    });
+  }
+
+  /** Before the approval, a plan with a file of its own: { plan, now }, the plan as if its text was approved, and the file. Else { plan } as it is. */
+  function draftOf(id, plan) {
+    if (!beforeApproval(plan) || !plan.planFile || plan.planFile === path.join(swarmDir(appHome, id), 'plan.md')) return { plan };
+    const now = planFileNow(id, plan);
+    if (!now.old) throw new Error(now.cut ? cutOffText(now.cut) : `The plan file ${now.file} is not there.`);
+    return { plan: { ...plan, ...frozenAtApproval(now.old.text) }, now };
+  }
+
+  /**
+   * Under the lock: the person's choice goes into the plan file, and is a version of its own that asks nobody. Lines in the file
+   * that nobody has sent stay unsent. A plan that waits for the person goes on waiting, with its new text. Returns the version's number, or null without versions.
+   */
+  function switchInPlan(id, plan, at, line, to, { reason, why }) {
+    const text = withLine(at.old.text, line, to, reason);
+    if (text === null) throw new Error(`The line of @${line} in "## Agents" of ${at.file} could not be changed: write ${shown(to)} there yourself.`);
+    const { newest } = teamNow(id, plan) ?? {};
+    if (text !== at.old.text) putInPlanFile(id, at, text, true);
+    const sent = newest ? withLine(versionText(id, newest.n), line, to, reason) : null;
+    const version = sent && sent !== versionText(id, newest.n) ? saveVersion(id, sent, { why, switched: line, designs: newest.designs }).n : null;
+    if (version) tellTypos(id);
+    if (plan.council?.state === 'awaiting_approval' && plan.council.planSha === at.old.sha) {
+      const is = readPlanFile(at.file);
+      if (is?.text !== text) { // somebody wrote in it at this very moment, and nobody has proposed that
+        backToDrafting(id, 'swarm_switch', 'plan changed');
+        return version;
+      }
+      updatePlan(appHome, id, (p) => { p.council = { ...p.council, planSha: is.sha, proposedAt: now() }; p.updatedAt = now(); });
+      appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `The plan waits for your approval. This is asked again because a switch changed the plan file${version ? `, which is v${version} now` : ''}: ${why}. Nothing else in it is different.`, channel: 'system', kind: 'system' });
+    }
+    return version;
+  }
+
+  /**
+   * swarm_switch with `person_post`: what the person wrote about one agent. Under one lock it is compared with their post,
+   * saved as the line that counts now, used up, and put in line for each agent that works on it. Then whoever rests is
+   * switched here, and the others when their turn ends (carrySwitches).
+   */
+  async function switchAsAsked(args) {
+    const { id } = loadGatePlan(args.swarm_id);
+    const name = stripAt(args.name);
+    if (name === 'coordinator') throw new Error('The coordinator cannot be switched: it runs the quest.');
+    validateName(name);
+    for (const no of ['only_provider', 'abort']) if (args[no]) throw new Error(`Leave ${no} out with person_post: the agent they named switches when its turn ends.`);
+    requireCoordinator(id, 'A switch the person asked for', 'ask @coordinator on the board instead.');
+    const saved = withSwarmLock(appHome, id, () => {
+      let draft;
+      try { draft = draftOf(id, loadGatePlan(id).plan); } catch (e) { throw new Error(`@${name} was not switched: ${e.message} #${args.person_post} can still be used.`); }
+      const { plan } = draft;
+      const { members } = readMembers(appHome, id);
+      const posts = readPosts(appHome, id);
+      const lists = readLists(appHome, id, plan);
+      const before = switchesFor(plan);
+      const agents = linesNow(plan.agents ?? {}, before);
+      const word = personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
+      const { line, to, post, why, anyone } = word;
+      const not = (reason) => { throw new Error(`@${name} was not switched: ${reason}. Nothing was changed, and #${post} can still be used.`); };
+      const there = Object.entries(members).filter(([n, m]) => m.status !== 'killed' && lineIn(agents, n) === line);
+      if (!Object.hasOwn(agents, line) && !there.length) not('nobody in this quest has that name');
+      const role = agents[line]?.role ?? there[0]?.[1].role;
+      const finished = there.flatMap(([n, m]) => { const reason = finishedWhy(n, m, posts, lists, plan); return reason ? [{ name: n, reason }] : []; });
+      const running = there.filter(([n]) => !finished.some((f) => f.name === n));
+      const over = lineOver(plan, lists, line, role);
+      if (!running.length && (over || (over === null && finished.length))) not(finished[0]?.reason ?? 'its steps are finished');
+      const stop = quotaStop(plan)(to.provider, to.model);
+      if (stop) not(stop.text);
+      const changed = { ...plan, agents: { ...agents, [line]: { role, ...agents[line], ...to } } };
+      for (const [n, m] of running.length ? running : [[line, { role }]]) {
+        const clash = rivalClash(changed, members, { ...m, name: n, role: m.role, provider: to.provider, model: to.model === 'default' ? null : to.model }, { approved: !beforeApproval(plan) || Boolean(draft.now) });
+        if (clash) not(clash);
+      }
+      const inPlan = draft.now && plan.agents?.[line];
+      const reason = `${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${why ? `: ${why}` : ''}`;
+      const version = inPlan ? switchInPlan(id, loadGatePlan(id).plan, draft.now, line, to, { reason, why: `@${line} runs with ${shown(to)}, because ${reason}` }) : null;
+      updateRun(appHome, id, (r) => {
+        const s = r.switches = switchesOf(r);
+        if (!inPlan) s.lines[line] = { ...(plan.agents?.[line] ? {} : { role }), ...to, post, ...(why ? { why } : {}), ...(anyone ? { anyone } : {}) };
+        s.used.push(`${post}/${line}`);
+        for (const [n] of running) {
+          const old = s.waiting.find((w) => w.name === n);
+          s.waiting = s.waiting.filter((w) => w !== old);
+          // One that is being switched right now keeps its claim: whoever carries it out leaves the newer choice in line.
+          s.waiting.push({ name: n, line, to, post, why, anyone, at: now(), ...(args.continue_now === undefined ? {} : { goOn: args.continue_now }), ...(old?.claim ? { claim: old.claim } : {}) });
+        }
+      });
+      // An older failure was about the model it had.
+      if (plan.agentFailures?.[line]) updatePlan(appHome, id, (p) => { delete p.agentFailures[line]; });
+      if (anyone) postDecision(id, { kind: 'made', what: `@${line} runs with ${shown(to)}`, why: String(args.reason ?? '').trim() || why || 'you let the coordinator pick', evidence: `#${post}, where you left the choice to the coordinator`, undo: 'choose again in the Quest panel' });
+      const warning = sameModelNote(plan, line, to);
+      // Nobody is at work for it, so no other post would say it.
+      if (!running.length && !version) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${line} starts with ${shown(to)}: ${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${warning ? `. ${warning}` : ''}`, channel: 'system', kind: 'system' });
+      return { line, to, post, finished, warning, ...(inPlan ? { plan: { file: draft.now.file, ...(version ? { version } : {}) } } : {}), names: running.map(([n]) => n) };
+    });
+    if (saved.plan) tellCutOff(id, saved.plan.file); // what the file was before is a version, or one line different
+    const went = saved.names.length ? await carrySwitches(id, { only: saved.names, atOnce: true }) : [];
+    const left = switchesOf(readRun(appHome, id)).waiting;
+    const told = new Set(went.map((w) => w.name));
+    return {
+      swarmId: id,
+      line: saved.line,
+      to: saved.to,
+      person_post: saved.post,
+      ...(saved.warning ? { warning: saved.warning } : {}),
+      ...(saved.plan ? { plan: saved.plan } : {}),
+      note: saved.names.length ? `Whoever starts for @${saved.line} from now on gets ${shown(saved.to)} too.` : `@${saved.line} is not at work now. It starts with ${shown(saved.to)}, and a second one too.`,
+      switched: went.filter((w) => w.switched).map(({ switched }) => switched),
+      waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: 'it is saved, and it switches when its turn ends' })),
+      skipped: [...saved.finished, ...went.filter((w) => w.reason).map(({ name: n, reason }) => ({ name: n, reason }))],
+    };
+  }
+
+  const claimHolds = (claim) => Boolean(claim) && now() - claim.at < SWITCH_MS && processRuns(claim.pid);
+
+  /**
+   * Carries out the switches that wait, each for an agent that rests: claimed under the lock, so that of several processes one
+   * does it. `me` is the seat whose tool process calls, and it never does its own: the switch ends that process. `atOnce`: the
+   * coordinator asked just now, so a pause only keeps the agent resting, as for any switch. Returns
+   * [{ name, switched } or { name, reason }] for what was decided; who is still at work is in neither.
+   */
+  async function carrySwitches(id, { me = null, only = null, atOnce = false } = {}) {
+    if (!switchesOf(readRun(appHome, id)).waiting.length) return [];
+    const terminals = await listHcTerminals();
+    if (!terminals.length) return []; // hc could not be asked who rests
+    const live = liveMapFrom(terminals);
+    const done = [];
+    const due = withSwarmLock(appHome, id, () => {
+      const run = readRun(appHome, id);
+      const plan = readPlan(appHome, id);
+      const membersData = readMembers(appHome, id);
+      const posts = readPosts(appHome, id);
+      const agents = run.pause ? agentsNow(id, terminals, { anyway: true }) : [];
+      let lists = null;
+      try { lists = readLists(appHome, id, plan); } catch {}
+      const mine = [];
+      const keep = switchesOf(run).waiting.filter((w) => {
+        const m = membersData.members[w.name];
+        if (!m || m.status === 'killed') return false; // whoever comes after it starts with the new line
+        if (w.name === me || (only && !only.includes(w.name)) || claimHolds(w.claim) || switching.has(`${id}/${w.name}`)) return true;
+        const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
+        if (paused && !atOnce) return true;
+        const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
+        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; return true; }
+        w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
+        if (w.askAt > now() && !atOnce) return true;
+        const finished = finishedWhy(w.name, m, posts, lists, plan);
+        if (finished) { done.push({ name: w.name, reason: finished, w }); return false; }
+        const stop = quotaStop(plan)(w.to.provider, w.to.model);
+        if (!stop) delete w.told;
+        else {
+          if (!w.told) done.push({ name: w.name, reason: `${stop.text}. It waits for that`, w });
+          w.told = true;
+          return true;
+        }
+        w.claim = { at: now(), pid: process.pid };
+        mine.push({ w: { ...w }, m, terminal, paused, hc: live[terminal] });
+        return true;
+      });
+      for (const d of done) tellNotSwitched(id, d); // before it is out of the line: one that dies in between says it twice, and never not at all
+      updateRun(appHome, id, (r) => { r.switches = { ...switchesOf(r), waiting: keep }; });
+      return mine;
+    });
+    for (const d of due) switching.add(`${id}/${d.w.name}`);
+    const went = await Promise.all(due.map(async (d) => {
+      try { return await carryOne(id, d); } finally {
+        switching.delete(`${id}/${d.w.name}`);
+        // Whatever went wrong: what is still in line is free for the next look.
+        dropWaiting(id, d.w, () => false);
+      }
+    }));
+    return [...done, ...went.filter(Boolean)].map(({ name, switched, reason }) => ({ name, ...(switched ? { switched } : { reason }) }));
+  }
+
+  /** The entry this process claimed leaves the line when `over` says so and no newer choice took its place; else it only loses the claim. */
+  function dropWaiting(id, w, over = () => true) {
+    try {
+      updateRun(appHome, id, (r) => {
+        const s = r.switches = switchesOf(r);
+        const is = s.waiting.find((x) => x.name === w.name && x.claim?.pid === w.claim.pid && x.claim.at === w.claim.at);
+        if (!is) return false;
+        if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is);
+        else {
+          delete is.claim;
+          if (is.post === w.post) is.askAt = now() + ASK_AGAIN_MS;
+        }
+      });
+    } catch {} // the quest was removed meanwhile
+  }
+
+  const tellNotSwitched = (id, { name, reason, w }) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${name} was not switched to ${shown(w.to)}, which the person chose in #${w.post}: ${reason.replace(/\.$/, '')}. Whoever starts for @${w.line} from now on gets it.`, channel: 'system', kind: 'system' });
+
+  /** Whether the id a chat gives is the model that was asked for: "opus" is "claude-opus-5-6" there. null when one of them does not say. */
+  const isModel = (asked, runs) => (!runs || asked === 'default' ? null : asked.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).every((word) => runs.toLowerCase().split(/[^a-z0-9]+/).includes(word)));
+
+  /** One claimed switch: { name, switched } or { name, reason }, null when the chat turned out to be at work, so that it waits on. */
+  async function carryOne(id, { w, m, terminal, paused, hc }) {
+    const { name, to, post } = w;
+    const refused = (reason) => {
+      withSwarmLock(appHome, id, () => { tellNotSwitched(id, { name, reason, w }); dropWaiting(id, w); });
+      return { name, reason };
+    };
+    const chatId = await resolveWorkerChatId(m, hc);
+    if (!chatId) return refused('its chat is not known');
+    const [model, effort] = [to.model === 'default' ? null : to.model, ['default', 'none'].includes(to.effort) ? null : to.effort];
+    // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
+    const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
+    const same = (before.provider ?? m.provider) === to.provider;
+    const itHas = (runs) => runs.provider === to.provider && (isModel(to.model, runs.model) ?? !same);
+    // It goes on by itself only when it had stopped at its limit: one that rests has said what it had to say.
+    const goesOn = !paused && ((itHas(before) ? null : w.goOn) ?? Boolean(seen?.rateLimit));
+    const host = (...args) => exec(resolveHostBin(), ['op', '--chat', chatId, '--state-dir', chatStateDir(), ...args], { timeout: 65000, allowFail: true });
+    const mode = m.bypass ? bypassModeFor(to.provider) : null;
+    const r = await host('switch_provider', JSON.stringify({ provider: to.provider, continueNow: goesOn && !same, ...(model ? { model } : {}), ...(effort && !same ? { thinking: effort } : {}), ...(mode ? { mode } : {}) }));
+    if (r.code !== 0) {
+      const why = (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 300);
+      const is = await runsNow(chatId); // an answer that never came is no refusal: it may have switched
+      if (!itHas(is)) return !is.provider || /while .* is (working|open)|in progress/i.test(why) ? null : refused(`its chat refused: ${why}`);
+    }
+    // In the same program the switch would undo nothing when only the effort is refused, so that is asked by itself.
+    if (same && effort) await host('set_thinking', JSON.stringify({ level: effort }));
+    if (to.provider !== m.provider) await exec('hc', ['label', terminal, `herdr-chat.provider=${to.provider}`], { timeout: 5000, allowFail: true });
+    const runs = await runsNow(chatId);
+    const odd = [
+      ...(effort && runs.effort !== effort ? [`It runs ${runs.effort ?? 'an effort its chat does not say'}, not ${effort}`] : []),
+      ...(isModel(to.model, runs.model) === false ? [`Its chat says that it runs ${runs.model}, not ${to.model}`] : []),
+    ].join('. ');
+    const checkpointPrepared = Boolean(parseJsonSafe(r.stdout)?.checkpointPrepared);
+    const switched = withSwarmLock(appHome, id, () => {
+      const is = readMembers(appHome, id)?.members?.[name];
+      if (!is || is.status === 'killed' || !sameAgent(m, is)) { dropWaiting(id, w); return null; }
+      const at = now();
+      const from = { provider: is.provider, model: is.model ?? 'default', effort: is.effort ?? 'default' };
+      patchRecord(id, name, { provider: to.provider, model, effort: effort ? runs.effort ?? effort : undefined, choice: post, chatId, rateLimit: null, switchHistory: [...(is.switchHistory ?? []), { from: from.provider, to: to.provider, model, effort: to.effort, reason: w.why || null, person_post: post, at, checkpointPrepared }] });
+      const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${[odd, noteNow(id, w.line, to)].filter(Boolean).map((x) => `. ${x}`).join('')}`;
+      const entry = appendPost(appHome, id, { ts: at, from: 'coordinator', to: [], text, channel: 'system', kind: 'switched', decision: { kind: 'switched', person_post: post } });
+      seatBack(id, [name]);
+      dropWaiting(id, w);
+      return { name, terminal, chatId, from: from.provider, to: to.provider, model, effort: runs.effort, ...(odd ? { note: odd } : {}), continueNow: goesOn, checkpointPrepared, seq: entry.seq };
+    });
+    if (!switched) return { name, reason: 'it was stopped meanwhile' };
+    watchedSwarms.get(id)?.rateLimitAlerted?.delete(name);
+    if (same && goesOn) await exec('hc', ['send', terminal, 'Continue.'], { timeout: 10000, allowFail: true });
+    return { name, switched };
+  }
+
+  /** One the Council was held without works again: it has its seat back, and the next swarm_council wakes it. */
+  const seatBack = (id, switched) => updatePlan(appHome, id, (fresh) => {
+    fresh.updatedAt = now();
+    const round = fresh.council?.round;
+    const { members } = readMembers(appHome, id);
+    for (const name of switched) {
+      if (!round?.without || !(name in round.without)) continue;
+      delete round.without[name];
+      if (members[name].briefSeq <= round.seq) delete round.out?.[name];
+      round.back = [...new Set([...(round.back ?? []), name])];
+    }
+  });
+
   async function runSwarmSwitch(args) {
+    if (args.person_post != null) return switchAsAsked(args);
+    if (args.effort != null) throw new Error('effort goes with person_post: without the person\'s word an agent keeps the effort it has.');
     const swarmId = assertValidSwarmId(args.swarm_id);
     const targetArg = stripAt(args.name);
     if (!targetArg) throw new Error('swarm_switch requires `name` (worker name, group prefix, or "all")');
@@ -3649,7 +4199,7 @@ export function createServer({
         const m = membersData.members[wName];
         const provider = requestedProvider === 'auto' || !(requestedProvider || args.model) ? null : requestedProvider || m.provider;
         if (provider === m.provider && !args.model) continue; // skipped below: it is there already
-        const left = leavesPlan(plan, { name: wName, ...m }, provider && { provider, model: args.model });
+        const left = leavesPlan(withSwitches(plan), { name: wName, ...m }, provider && { provider, model: args.model });
         if (left) throw new Error(`Nobody was switched: for @${wName}, ${left}. To use another model, say why in reason: it is recorded as your decision.`);
       }
     }
@@ -3672,6 +4222,15 @@ export function createServer({
         continue;
       }
       const m = membersData.members[wName];
+      const chosen = switchesOf(readRun(appHome, swarmId)).waiting.find((w) => w.name === wName);
+      if (claimHolds(chosen?.claim)) {
+        skipped.push({ name: wName, reason: 'switch already in progress' });
+        continue;
+      }
+      if (chosen && !quotaStop(plan)(chosen.to.provider, chosen.to.model)) {
+        skipped.push({ name: wName, reason: `the person chose ${shown(chosen.to)} for it in #${chosen.post}, and it gets that when its turn ends` });
+        continue;
+      }
       const prevProvider = m.provider;
       const prevModel = m.model;
       let targetProvider;
@@ -3697,7 +4256,7 @@ export function createServer({
       }
 
       let model = args.model ? String(args.model) : null;
-      const clashOf = (to) => rivalClash(plan, membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan), apart: !args.model });
+      const clashOf = (to) => rivalClash(withSwitches(plan), membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan), apart: !args.model });
       const clash = clashOf({ provider: targetProvider, model });
       if (clash) {
         // Nobody named a model, so one that breaks no rule is as good; else whoever asked hears which there are.
@@ -3711,6 +4270,11 @@ export function createServer({
         }
         targetProvider = fit.provider;
         model = fit.model === 'default' ? null : fit.model;
+      }
+      const stop = requestedProvider !== 'auto' && quotaStop(plan)(targetProvider, model);
+      if (stop) {
+        skipped.push({ name: wName, reason: stop.text });
+        continue;
       }
 
       const chatId = await resolveWorkerChatId(m, liveMap[m.terminal]);
@@ -3776,7 +4340,8 @@ export function createServer({
       const withModel = (provider, model) => (plan.agents && model ? `${provider} ${model}` : provider);
       const what = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)`;
       const effortLost = runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : '';
-      const postText = `${what}${reason ? `: ${reason}` : ''}${effortLost}`;
+      const warning = plan.agents ? sameModelNote(plan, lineIn(plan.agents, wName), { provider: targetProvider, model: m.model ?? 'default' }) : null;
+      const postText = `${what}${reason ? `: ${reason}` : ''}${effortLost}${warning ? `. ${warning}` : ''}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',
@@ -3785,7 +4350,7 @@ export function createServer({
         channel: 'system',
         kind: 'switched',
       });
-      const left = plan.agents && (leavesPlan(plan, { name: wName, ...m, provider: prevProvider, model: prevModel }, { provider: targetProvider, model: m.model }) ?? (effortLost && `the plan has ${m.effort}`));
+      const left = plan.agents && (leavesPlan(withSwitches(plan), { name: wName, ...m, provider: prevProvider, model: prevModel }, { provider: targetProvider, model: m.model }) ?? (effortLost && `the plan has ${m.effort}`));
       if (left) postDecision(swarmId, { kind: 'made', what: `${what}${effortLost}`, why: reason ?? 'the provider did not take the effort', evidence: `#${post.seq}; ${left}`, undo: 'swarm_switch back', switched: post.seq });
 
       switched.push({
@@ -3796,6 +4361,7 @@ export function createServer({
         to: targetProvider,
         model: m.model,
         ...(m.effort ? { effort: runs } : {}),
+        ...(warning ? { warning } : {}),
         continueNow: goesOn,
         checkpointPrepared: Boolean(parsed?.checkpointPrepared),
         seq: post.seq,
@@ -3807,17 +4373,7 @@ export function createServer({
 
     if (switched.length) {
       commitMembersDiff(swarmId, membersBefore, membersData);
-      updatePlan(appHome, swarmId, (fresh) => {
-        fresh.updatedAt = now();
-        // One the Council was held without works again: it has its seat back, and the next swarm_council wakes it.
-        const round = fresh.council?.round;
-        for (const { name } of switched) {
-          if (!round?.without || !(name in round.without)) continue;
-          delete round.without[name];
-          if (membersData.members[name].briefSeq <= round.seq) delete round.out?.[name];
-          round.back = [...new Set([...(round.back ?? []), name])];
-        }
-      });
+      seatBack(swarmId, switched.map(({ name }) => name));
     }
 
     return { swarmId, switched, skipped };
@@ -4094,7 +4650,7 @@ export function createServer({
 
   /** What `schedule`, `claim` and the rest of side-quests.mjs ask for. Call it under the lock when something is decided with it. */
   function nowOf(id, { terminals, free, except = null, extra }) {
-    const plan = readPlan(appHome, id);
+    const plan = withSwitches(readPlan(appHome, id));
     const run = readRun(appHome, id);
     const starting = Object.entries(run.starting).filter(([name, s]) => name !== except && isFresh(s.at));
     return {
@@ -4307,6 +4863,7 @@ export function createServer({
       return { answer, entry: appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [...new Set(to)], text, channel: 'system', kind: resume ? 'resumed' : 'paused' }) };
     });
     questLog.log(resume ? 'resume' : 'pause', result.answer);
+    if (resume) await carrySwitches(id).catch((e) => questLog.log('status', { swarmId: id, why: 'switch', error: e.message })); // before anybody is woken
     const { delivered = [] } = result.entry ? await deliver(id, readMembers(appHome, id), result.entry) : {};
     if (resume) await sendHeld(id);
     if (resume) await sideTick(id, { told: delivered.map((d) => d.target) });
@@ -4688,7 +5245,20 @@ export function createServer({
     const step = sq.nextStep(lists, { ...facts, changed: null });
     if (step.do === 'recheck') return sq.nextStep(lists, { ...facts, changed: await changedNow(id, lists) }); // git is only asked when it matters
     const waits = step.do === 'start' && step.lane !== 'builder' && await notMerged(lists, lists.files.filter((f) => f.tasks.includes(step.task)));
-    return waits ? { ...step, text: `${waits}: merge its builder's branch first. ${step.text}` } : step;
+    const text = waits ? `${waits}: merge its builder's branch first. ${step.text}` : step.text;
+    const found = step.do === 'start' && owedWake(id, lists, step);
+    const owed = found && (!found.told || found.told === 'merge') ? found : null; // else it has heard that it does not come
+    return { ...step, text: owed ? `${text} ${owed.name ? `@${owed.name}` : 'Who had that lane'} is woken for this by itself${waits ? ' once it is merged' : ''}, so start nobody unless you heard that it cannot be.` : text };
+  }
+  /** The wake that waits for this step and lane, with the name of who is woken, or undefined. */
+  function owedWake(id, lists, { task, lane }) {
+    const w = readRun(appHome, id).wakes?.find((x) => !x.why && x.step === task && x.lane === lane);
+    return w && { ...w, name: w.agent ?? lastIn(id, lists.tasks.find((t) => t.id === task), lane) };
+  }
+  /** The one who had this lane of a step last: a tester that was replaced is still in the list. */
+  function lastIn(id, task, lane) {
+    const { members } = readMembers(appHome, id);
+    return Object.keys(task.hands).filter((n) => task.hands[n] === lane).sort((a, b) => (members[b]?.briefSeq ?? 0) - (members[a]?.briefSeq ?? 0))[0];
   }
   /** Everybody of this quest who is awake or rests, and those being started. An empty `terminals` means that hc did not answer: then nobody counts as gone. */
   function aliveIn(id, terminals) {
@@ -4806,7 +5376,8 @@ export function createServer({
         if (!awake(rec) || (!told.includes(name) && (held.has(rec.terminal) || ['working', 'starting'].includes(live[rec.terminal]?.status)))) continue;
         const step = await nextFor(id, who, { terminals, free });
         const others = who !== null && step.quest && step.quest !== who && awake(coordinator); // the orchestrator does that one
-        const wakes = !others && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do);
+        const owed = step.do === 'start' && owedWake(id, readLists(appHome, id), step);
+        const wakes = !others && !(owed && !owed.told) && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do); // it hears of a wake that cannot be
         if (!wakes) {
           // When this wait is over (memory, quota), it hears so at once; the count goes on.
           if (readRun(appHome, id).told[name]?.at) updateRun(appHome, id, (r) => { if (r.told[name]) r.told[name].at = null; });
@@ -5105,12 +5676,15 @@ export function createServer({
   /** Somebody who had this lane of this step before, and rests: it gets the next round in the chat and worktree it has. */
   async function wakeAgain(args, place, member, terminals, plan) {
     const { id, name, seat } = place;
-    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: member.provider, model: member.model, again: true });
+    const owed = owedSwitch(id, name, member.choice);
+    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: (owed ?? member).provider, model: (owed ?? member).model, again: true });
     const text = `@${name} [${member.role}] ${String(args.brief)}`;
     let entry = null;
     // On the board before its lane runs: when this is cut off in between, there is a brief to read.
-    const refused = confirmPlace(place, () => { entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
+    const refused = confirmPlace(place, () => { place.briefed = true; entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
+    withSwarmLock(appHome, id, () => putInLine(id, name, member.choice));
+    await carrySwitches(id, { only: [name] }); // before its brief. One that cannot be switched works on as it is, and the board says why
     await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.`)], { timeout: 10000 });
     withSwarmLock(appHome, id, () => {
       const is = readMembers(appHome, id)?.members?.[name];
@@ -5124,7 +5698,7 @@ export function createServer({
       patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
     });
     givePlaceBack(place);
-    touchWatchdog(id);
+    if (!place.look) touchWatchdog(id); // any agent's tool process wakes, and only a coordinator's watches
     questLog.log('spawn', { swarmId: id, name, again: true, lane: seat.lane, step: seat.task, stage: stageOf(plan) });
     return { swarmId: id, name, again: true, role: member.role, terminal: member.terminal, cwd: member.cwd, branch: member.branch ?? null, seq: entry.seq };
   }
@@ -5222,6 +5796,7 @@ export function createServer({
         default: { type: 'string', description: 'ask: what you do until they answer.' },
         answers: { type: 'integer', minimum: 1, description: 'answered: the number of the question.' },
         person_post: { type: 'integer', minimum: 1, description: 'answered: the number of the person\'s post.' },
+        in_chat: { type: 'string', description: 'answered, instead of person_post: what they wrote in your own chat, word for word. It is marked as that, and never counts for a question that needs their "#N yes".' },
         step: { type: 'string', description: 'stopped: the step\'s number, or "whole".' },
         finish_line: { type: 'string', description: 'ask, only to change the approved finish line: the whole new "Done when" text.' },
       },
@@ -5374,6 +5949,8 @@ export function createServer({
         reason: { type: 'string', description: 'Why, recorded on the board and in the switch history. Needed when the approved plan has another model for this worker: the switch is then recorded as your decision.' },
         continue_now: { type: 'boolean', description: 'Resume immediately with "Continue." after handoff checkpoint (default true).' },
         abort: { type: 'boolean', description: 'Abort an active busy turn and wait for idle before switching (default false).' },
+        effort: { type: 'string', enum: [...EFFORTS, 'default', 'none'], description: 'With person_post: the effort in that post, or your own pick.' },
+        person_post: { type: 'integer', description: 'The number of the person\'s own post that says "switch @<name>: <maker> <model> <effort>.". name, provider, model and effort have to be exactly that; after "anyone" they are your pick. The agent switches when its turn ends, one that has not started starts so.' },
       },
       required: ['swarm_id', 'name'],
       run: (args) => runSwarmSwitch(args),
@@ -5536,6 +6113,44 @@ export function createServer({
     }
   }
 
+  /** The newest open question about a design, for the panel's "Approve design", or null: also when the plan is approved. */
+  function designAsked(id, plan) {
+    const q = beforeApproval(plan) ? decisionsOf(readPosts(appHome, id)).open.findLast((x) => x.design) : null;
+    return q ? { title: q.design.title, board: q.design.board, canvas: q.design.canvas, picture: q.design.picture, question: q.seq } : null;
+  }
+
+  /**
+   * For the panel, what no other part of the snapshot says: { version, steps, lines, waiting, designReady }. What it is exactly
+   * stands in the README. A plan or a list that cannot be read now gives { error }, and the rest of the panel goes on.
+   */
+  function planNowOf(id, saved, members) {
+    try {
+      const { plan } = draftOf(id, saved);
+      const run = readRun(appHome, id);
+      const lists = readLists(appHome, id, saved);
+      const steps = planFileSteps(saved);
+      const tests = testsOf(saved);
+      const agents = withSwitches(plan).agents ?? {};
+      const team = teamNow(id, saved);
+      const alive = (n) => members[n]?.status !== 'killed';
+      const asked = team?.asks ? Object.keys(members).filter((n) => alive(n) && (!team.asks.first || members[n].briefSeq > team.asks.seq)) : [];
+      const silent = [...(team?.owing ?? []), ...(team?.excused ?? []).map((e) => e.name)];
+      const inLane = (s) => { const { checker, prover } = lists?.tasks.find((t) => String(t.id) === s.id)?.lanes ?? {}; return [checker?.agent, prover?.agent].filter(Boolean); };
+      return {
+        version: team?.newest ? { n: team.newest.n, asks: team.asks.n, asked, read: asked.filter((n) => !silent.includes(n)) } : null,
+        steps: steps.map((s) => ({
+          id: s.id,
+          after: [...new Set(s.after.map((a) => stepFor(steps, { step: a })?.id).filter(Boolean))],
+          builders: plan.building?.find((b) => b.id === s.id)?.owners ?? [],
+          testers: tests ? Object.keys(tests).filter((n) => tests[n].includes(s.id)) : inLane(s),
+        })),
+        lines: Object.fromEntries(Object.entries(agents).map(([n, { role, provider, model, effort, post, why, anyone }]) => [n, { role, provider, model, effort, by: !post ? 'plan' : anyone ? 'coordinator' : 'person', ...(post ? { post } : {}), ...(post && why ? { why } : {}) }])),
+        waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : 'turn' })),
+        designReady: designAsked(id, saved),
+      };
+    } catch (e) { return { error: e.message }; }
+  }
+
   async function studioSnapshot(args, mark) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
@@ -5644,6 +6259,7 @@ export function createServer({
           const hallView = await hallNow(chosenId, selected.members);
           if (hallView) selected.hallView = hallView;
           mark('hall');
+          selected.planNow = planNowOf(chosenId, plan, membersData.members);
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;
@@ -5709,7 +6325,8 @@ Usage:
   herdr-swarm post-person <swarm_id> [--to <names>] <text>
                                    Post what the person typed in the Quest panel (wakes the coordinator; not an MCP tool).
                                    --to map,risk: these receive it, and the names in the text wake nobody
-  herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>]
+  herdr-swarm design <swarm_id> ask --canvas <folder> --board <name> [--title <t>] [--png <file>]
+  herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>] [--person-post <n>]
                                        Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
   herdr-swarm models                   Show available providers & claude/agy/codex models
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
@@ -5720,13 +6337,16 @@ Usage:
   herdr-swarm studio [swarm_id] [cwd]  Print combined JSON snapshot for the Swarm Studio UI
 `;
 
+/** The server as the person's Herdr runs it: tests make their own. */
+const realServer = () => createServer({ chatReady: { forMs: 30_000, everyMs: 200 } });
+
 async function runCli(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '-h' || cmd === '--help') {
     process.stdout.write(USAGE);
     return 0;
   }
-  const srv = createServer();
+  const srv = realServer();
   if (cmd === 'mcp') {
     await srv.serveMcp();
     return 0;
@@ -5794,7 +6414,7 @@ async function runCli(argv) {
   if (cmd === 'design') {
     // Records or removes an approved design in the quest folder. Not an MCP tool.
     try {
-      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm design <swarm_id> ask|add|remove ...');
       console.log(JSON.stringify({ ok: true, data: srv.design(argv[1], argv[2], argv.slice(3)) }));
       return 0;
     } catch (e) {
@@ -5836,7 +6456,7 @@ async function runCli(argv) {
       const moved = [];
       const records = [];
       const left = [];
-      const srv = createServer();
+      const srv = realServer();
       for (const s of listSwarms(appHome, {})) {
         if (s.activeCount > 0 || s.totalCount === 0) continue;
         try { records.push((await srv.keepRecord(s.swarmId))?.dir ?? null); } catch (e) { left.push(e); e.message = `${s.swarmId} stays: ${e.message}`; continue; }

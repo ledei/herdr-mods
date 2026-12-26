@@ -839,6 +839,25 @@ test('challengers: nobody is gone when hc gives no answer, and time releases not
   assert.deepEqual(s.run().released, []);
 });
 
+test('challengers: a caller nobody can place, who gives a reader\'s name, reads what that reader may read', async () => {
+  const s = await challenged('doubt', 'poke');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  const nobody = s.make(undefined, { hostCommandRe: /node/, parentPids: () => [] });
+  const has = async (reader) => (await nobody.callTool('swarm_read', { swarm_id: s.id(), reader, status: false })).posts.some((p) => p.seq === seq);
+  assert.deepEqual([await has('map'), await has('poke'), await has('doubt')], [false, false, true]);
+});
+
+test('challengers: when the last one answers while hc is silent, what was held is let go all the same', async () => {
+  const s = await challenged('doubt', 'poke');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  s.hc.answers = false;
+  await finds(s, 'poke');
+  assert.deepEqual(s.run().released, [seq]);
+  s.hc.answers = true;
+  await s.of('map').tick();
+  assert.ok(heard(s, 'map').includes(seq));
+});
+
 test('challengers: swarm_council excuses a silent one with a reason, and says until then what is held', async () => {
   const s = await challenged('doubt', 'poke');
   const { seq } = await finds(s, 'doubt');

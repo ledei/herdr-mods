@@ -607,6 +607,32 @@ export const placesTaken = (state) => whole(state).tasks.filter(busyLane).length
 /** The lane a step needs next, null when it needs nobody any more. */
 export const openLane = (state, task) => nextLane(taskOf(whole(state), task)) ?? null;
 
+/**
+ * Who has to go on now that a post changed the lists from `before` to `after`: [{ step, round, lane, agent }], or with `why`
+ * where nobody is woken. `ended` is the lane its author ended, { task, lane, result }, or null. Only a step that came back is
+ * woken, never one in its first round. `agent` is the builder; which tester it is, whoever wakes it looks up.
+ */
+export function whoGoesOn(before, after, ended) {
+  const s = whole(after);
+  const out = [];
+  for (const t of s.tasks) {
+    const was = taskOf(whole(before), t.id);
+    const at = { step: t.id, round: t.rounds, lane: nextLane(t) };
+    const mine = ended?.task === t.id ? ended : null;
+    const { stopped } = questOf(s, t.quest);
+    if (t.rounds > was.rounds) {
+      if (stopped) out.push({ ...at, why: stopped.why });
+      else if (mine?.result === 'fail') out.push({ ...at, agent: was.lanes.builder.agent });
+      else out.push({ ...at, why: 'a case failed, and the coordinator says who mends it' });
+    } else if (mine?.result === 'pass' && t.rounds && CHECKS.includes(at.lane) && at.lane !== mine.lane && !busyLane(t)) {
+      // The same code would fail again, and cost a round.
+      const work = (state) => JSON.stringify(state.files.filter((f) => f.tasks.includes(t.id)).map((f) => [f.repo, f.path, f.commits]));
+      out.push(mine.lane === 'builder' && work(whole(before)) === work(s) ? { ...at, why: `@${was.lanes.builder.agent} said it is done and changed nothing that was not known before`, byHand: true } : at);
+    } else if (!ended && isFinished(was) && at.lane) out.push({ ...at, why: `a result came after the step was finished, and a ${at.lane} looks at it again` });
+  }
+  return out;
+}
+
 /** This agent was stopped or never got its brief: its place is free again, and the work it saved stays. */
 export function leave(state, { agent }) {
   const work = workOf(state, agent);

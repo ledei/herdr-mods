@@ -24,7 +24,7 @@ This installs:
    In a quest with side quests also `step` and `lane` (builder, checker, researcher, prover).
 5. `swarm_post`: appends `#seq` posts to `board.jsonl` and wakes `@mentioned` workers or `@coordinator` via `hc send`. Before approval, a post that starts with `v3 fine` or `v3 change` is an answer to that version of the plan.
 6. `swarm_read`: returns board messages (`since`/`seqs`), live `hc ls` worker states, worker `rateLimit` status + failover suggestions, and 0-token stall diagnostics. `versions` says who has not answered the plan and which changes are open.
-7. `swarm_switch`: switches a worker, group, or `"all"` (with optional `only_provider`) onto another provider/model in-place via `herdr-chat-host op switch_provider`, preserving the terminal tab, git worktree, bypass permissions, and redacted conversation checkpoint.
+7. `swarm_switch`: switches a worker, group, or `"all"` (with optional `only_provider`) onto another provider/model in-place via `herdr-chat-host op switch_provider`, preserving the terminal tab, git worktree, bypass permissions, and redacted conversation checkpoint. With `person_post` it carries out what the person chose (see Switching an agent).
 8. `swarm_council`, `swarm_propose`, `swarm_decide`, `swarm_report`: the gate calls below.
 9. `swarm_kill`: refuses to discard uncommitted edits or unmerged commits unless `force: true`, then closes `hc` terminals and removes merged worktrees. With `name: "all"` it first copies the quest to the project's notes (see Closing).
 10. `swarm_side_quest`: for the coordinators of a quest with side quests: the next step from the saved lists, and what they record there.
@@ -51,6 +51,40 @@ Quests with `rules: 2` only. While a Council of two or more is open and the plan
 - **Stall alarm**, in every stage of such a quest: a post needs an answer only from whom it names (from the coordinator when an agent names nobody, only killed agents, or itself), and only a `blocked` or `brief` post, or a message with a question mark, "please", "can you", "could you" or "needs you"; what the person writes is judged by the older, wider words ("fix", "check" and the like; thanks need none). A `change` to a version of the plan always needs one, a `fine` none. One that still waits or is held does not count, nor one its receiver has read past.
 - **Brief.** A researcher is told that they are the expert on what they read and should correct others about it.
 
+## Switching an agent
+
+The person can switch the agent, model and effort of anyone in the plan except the coordinator, also of one that has not started. Their word is a message sent in the Quest panel: `@coordinator` alone on the first line, and right under it one line for each agent, `switch @build: claude opus high. Why: "it is hard"`, or `switch @build: anyone.` (`switchText` writes it, `switchesIn` reads it, in `lib/decisions.mjs`).
+
+- The coordinator calls `swarm_switch` with `name`, `provider`, `model`, `effort` and `person_post`, the number of that message. The engine compares all four itself. The newest message about an agent counts, and only once. With "anyone" the coordinator picks, and that stands as its decision. Without `person_post` a switch is the coordinator's own decision, as at a quota limit, and it cannot give an `effort`.
+- What was approved stays in `agents`. The change is saved beside it, in `switches.lines` in `run.json`, and whoever starts for that line from then on gets it, `build-2` too.
+- One at rest is switched at once. For one at work the switch waits (`switches.waiting`): any tool process carries it out within seconds after the turn ends, never the agent's own. It survives a restart, comes before the posts that wait and before a new brief, holds during Pause, waits when the new model has no quota, and gives way to a newer choice. Posts wait for a switch two minutes at most. The agent keeps its chat and its files, and goes on by itself only if it had stopped at a limit.
+- Each agent gets an answer of its own: switched (with the effort the chat really runs), waiting, or not switched and why. One whose work is done is not switched.
+- A model without quota stops only that model. The others of the same maker can still be chosen.
+- Before the approval the choice goes into the plan file, and becomes a version of the plan that asks nobody. When the plan waited for the person, they are asked again with the new text.
+- "## Agents" can say who tests what: `- tests: @test-a 2, 5; @test-b 1, 3`. The same model for who builds a step and who checks it gives a warning, at `swarm_propose` and after a switch.
+- `swarm_decide` with kind `answered` and `in_chat` (their words) closes a question they answered in the coordinator's chat. It never answers a question that needs their own "#N yes".
+
+For the panel all of this is in `selected.planNow` of `herdr-swarm studio <id>`, or `{error}` when the plan or a list cannot be read:
+
+```
+version: null | { n, asks, asked: [name], read: [name] }
+steps:   [{ id, after: [id], builders: [name], testers: [name] }]
+lines:   { <name>: { role, provider, model, effort, by: plan | person | coordinator, post?, why? } }
+waiting: [{ name, line, to: { provider, model, effort }, post, why?, at, reason: turn | paused | quota }]
+designReady: null | { title, board, canvas, picture, question }
+```
+
+## Who goes on after a test result
+
+In a quest with side quests, made since this rule (`wakes: true` in `plan.json`), a test result goes straight to the agent who has to go on. In an older one the coordinator starts each of them, as before.
+
+- A checker or prover that ends its lane with NOT VERIFIED wakes the builder of that step, with the fault and the runs that show it, quoted under the tester's name.
+- The builder's next `done` wakes the checker who had the step last, once the fix is in the main working tree of every repository it is in. Git is asked, also about work with the same content under another commit. Until then the coordinator has one line that says what to merge and how to start the checker by hand. A prover that sent the step back comes after the checker has passed.
+- The post only saves who is owed (`wakes` in `run.json`). A tool process wakes them in one of its looks, every 3 s, the same way as `swarm_add`, with its lane and its refusals. An agent never wakes itself. It happens once, also after a restart and with several tool processes: an entry is claimed first, and the lists decide. Somebody started by hand takes its place.
+- It waits, with one line to the coordinator for each reason: during Pause, for a merge, for quota, for memory or room, and for a dialog in the agent's terminal. An agent still at work, or git that does not answer, is said after ten minutes. It is looked at again within 20 s.
+- Nobody is woken, and the coordinator hears why: the step is out of rounds, the side quest has stopped, the agent's chat is gone, a result came after the step was finished, a case failed, or the builder's `done` changed nothing (the same code would only cost a fix round). The same when a brief could not be typed, or when the process ended while it sent one: then nobody knows whether it arrived.
+- The first round of a step is always started by its coordinator, who also merges and stops as before.
+
 ## Pipeline rules
 
 `swarm_plan` writes `rules: 2` into `plan.json` when it creates a gated quest. Only quests with `rules` follow the rules below, and only those with 2 or more have versions of the plan: one that started with 1 goes on without them. No tool call adds or removes it, and a quest without it finishes by the older rules. Everything new in `plan.json` is optional.
@@ -62,12 +96,13 @@ Quests with `rules: 2` only. While a Council of two or more is open and the plan
 | Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git in a repository of that step), `swarm_report` (every building step VERIFIED in each repository its files lie in, those unchanged up to the final commit there, or stopped; files no step owns unchanged since a VERIFIED of the whole; nothing uncommitted or on a newer branch) | `lib/verdicts.mjs`, `lib/repos.mjs` |
 | Proof and eval | `proof` (what "## Proof" and "## Eval" say) and `proofLevel`, frozen at approval, the level only ever raised (`proofRise` says from what and why); `evidence: {step, proofs, touches, gated, answers}` on a post | `swarm_propose` (form, level too low), `swarm_plan` and `swarm_report` (points changed), `swarm_post` (a VERIFIED needs command, output, exit 0, commit and `touches`; a model only for an approved rule; from the sender's own terminal), `swarm_report` (a check of the level, or a judge's point, with neither proof nor reason) | `lib/evidence.mjs` |
 | Versions of the plan | `versions.json` (`{list: [{n, at, seq, sha, designs, why, first, typo}], noes, excused, kept}`) and `versions/v<n>.md`; `version: {n, verdict, brief}` on the post that answers | `swarm_propose` and `approve` (an answer owed, a change open, a text or design the team was not sent), `swarm_plan` (`change`, `restore`, `no`), `swarm_post` (the form, from the agent's own terminal), `swarm_council` (`without` with `reason`) | `lib/plan-versions.mjs` |
-| Approved designs | `designs.json` | `swarm_propose` | `lib/pipeline.mjs` |
+| Approved designs | `designs.json`; `design` on a question about one | `swarm_propose`; `herdr-swarm design <id> ask` and `add --person-post` (see below) | `lib/pipeline.mjs`, `lib/designs.mjs` |
 | Small job | `smallJob: true` (`false` once taken back) | `swarm_plan`, `swarm_add` (one researcher), `swarm_propose` (one building step) | `lib/pipeline.mjs` |
 | Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent), `swarm_switch` (another model needs a reason and becomes a decision) | `lib/agents.mjs` |
 | Recipes | `recipe` from the start; `recipePlan` (what "## Recipe" says), frozen at approval; `failedStarts`; `findings: {by, found}` or `{answers}` on a post | `swarm_plan` (which one, and when it may change), `swarm_add` (nobody writes in a question; rivals and their judge on other models), `swarm_propose` (form; its answer says why a challenge is needed), `swarm_post` (findings), `swarm_switch` (the judge's model), `swarm_report` (a question's answer; findings that block; `challenge` when others depend on the work) | `lib/recipes.mjs` |
 | Quota | `usage-limits.state` in `shared.json`, saved by the usage-limits panel | `swarm_add`; shown by `swarm_models` | `lib/quota.mjs` |
 
+- `herdr-swarm design <id> ask --canvas <folder> --board <name>` (coordinator only, before the approval) freezes a board and its picture and asks the person about it. It saves no design and holds nothing up. Their own "#N yes" in the panel approves it, and `design <id> add` with the same board and `--person-post <number of their yes>` saves exactly what they were shown. A board or picture that changed since is refused: ask again. The same board asked twice is one question, and a new version of it closes the old one. Once the plan is approved the question is over, and a later yes is refused: `add` without `--person-post` saves the design as one that came later.
 - A new plan check is a function `(text, context) => [failure]` in `PLAN_CHECKS`; what approval freezes is in `frozenAtApproval`; what the report waits for is in `testedNow` in `bin/herdr-swarm.mjs`.
 - The level comes from the plan, what testers say and the real change: `git diff` from the commit at the approval (`start`), or an older one a worker's branch began at, to the final commit. Lines git cannot show make it Strict. It reads the quest's repository and those the steps' `owns` lead to; one it cannot read makes that report Strict without raising the saved level. An empty list of changed files makes it Standard, and is not saved either. Nothing is searched below a folder: `readRepos` gives the one list that level, cover and age go by. `proofFacts` asks git before the lock, `levelNow` works out the level inside it and saves a higher one at once, also when the report is then refused, and `provenNow` decides whether it goes out. A quest approved without `proof` skips all of this.
 - `install.sh swarm` installs every file under `skill/quest/` and removes one it installed before that is no longer there (listed in `.shipped`).
