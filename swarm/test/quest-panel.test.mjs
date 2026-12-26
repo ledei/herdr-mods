@@ -8,7 +8,7 @@ import module from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../bin/herdr-swarm.mjs";
-import { gateOf } from "../mod/view-state.js";
+import { buildStudioViewState, gateOf } from "../mod/view-state.js";
 
 const ON = { on_click: "click", on_hover: "hover", on_mouse_down: "down", on_window_mouse_move: "move", on_window_mouse_up: "up", on_size_change: "size", on_scroll_wheel: "wheel" };
 function makeEl(kind, arg) {
@@ -261,4 +261,30 @@ test("a draw that Herdr cut off has shown no button, so no rest has begun", asyn
   await pass(5000);
   await press(view, "approve-run");
   assert.deepEqual(approvals(), []);
+});
+
+// --- what the head says ---
+
+const works = (role, more = {}) => agent(role, { status: "working", live: { state: "live", status: "working" }, ...more });
+/** The head's line under the rooms, with these steps: [title, ...agents]. */
+const headOf = (members, steps, posts = []) => {
+  const { selected } = quest({ members, posts: posts.map((p, i) => ({ seq: i + 1, ts: clock + i, to: ["coordinator"], text: "Hi", kind: "message", ...p })), planSteps: steps.map(([title, ...workers], i) => ({ id: i + 1, title, workers })) });
+  return buildStudioViewState({ ok: true, swarms: [], selected }, {}, clock).now;
+};
+
+test("the head names the step that somebody works on, as the step list does", () => {
+  const steps = [["The colours", "build", "test"], ["The switch", "next"]], done = { from: "build", kind: "done" };
+  const crew = { build: agent("builder"), test: agent("tester"), next: agent("builder") };
+  assert.equal(headOf({ ...crew, build: works("builder") }, steps), "Now: The colours");
+  assert.equal(headOf({ ...crew, test: works("tester") }, steps, [done]), "Now: The colours", "handed in, and a tester is at it");
+  assert.equal(headOf({ ...crew, build: works("builder") }, steps, [done]), "Now: The colours", "it said done, and works on in the same turn");
+  assert.equal(headOf({ ...crew, test: works("tester") }, steps, [done, { from: "test", kind: "done" }]), "Now: The colours", "so does a tester that has said something");
+  assert.equal(headOf(crew, steps, [done]), "Next: The switch", "nobody is at it");
+  assert.equal(headOf({ build: agent("builder") }, steps.slice(0, 1), [done]), "All steps done", "as before");
+});
+
+test("a coordinator at work is at no step: the head doesn't name one for it", () => {
+  const crew = { lead: works("coordinator"), build: agent("builder") };
+  assert.equal(headOf(crew, [["The colours", "lead", "build"], ["The switch", "build"]]), "Next: The colours");
+  assert.equal(headOf({ lead: works("coordinator") }, [["The colours", "lead"]]), "Next: The colours", "also when it is the only one in the step");
 });

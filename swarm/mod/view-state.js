@@ -420,11 +420,15 @@ function hallNodesOf(selected, nodes) {
   });
 }
 
-/** One line for the hall bar: what is happening now, else what comes next. A crashed agent is never the one at work, or next. */
-function nowLine({ steps, totalCount }, hallNodes, ended) {
+/**
+ * One line for the hall bar: what is happening now, else what comes next. A crashed agent is never the one at work, or next.
+ * Who works on a numbered step is the step list's answer: an agent can say done and work on, and a coordinator is at no step.
+ */
+function nowLine({ steps, totalCount }, list, hallNodes, ended) {
   if (ended) return "Quest ended";
-  const crashed = new Set(hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name)), first = (status, test = () => true) => steps.find((s) => s.status === status && test(s))?.title;
-  const lines = [["Now", first("working")], ["Crashed", first("blocked", (s) => crashed.has(s.owner))], ["Stuck", first("blocked")], ["Next", first("pending")], ["Stopped", first("stopped")]];
+  const rows = list.groups.flatMap((g) => g.rows).filter((r) => r.no), crashed = new Set(hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name));
+  const first = (status, test = () => true) => steps.find((s) => s.status === status && test(s))?.title;
+  const lines = [["Now", rows.length ? rows.find((r) => r.mark === "now")?.name : first("working")], ["Crashed", first("blocked", (s) => crashed.has(s.owner))], ["Stuck", first("blocked")], ["Next", steps.find((s) => s.status === "pending" || (rows.length && s.status === "working"))?.title], ["Stopped", first("stopped")]];
   const hit = lines.find(([, title]) => title);
   return hit ? `${hit[0]}: ${hit[1]}` : totalCount ? "All steps done" : "Spawn workers or post a plan";
 }
@@ -1136,7 +1140,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
 
   const bays = assignBays(selected);
   const hallNodes = hallNodesOf(selected, bays.allNodes);
-  const progress = deriveProgress(selected, bays.workers);
+  const progress = deriveProgress(selected, bays.workers), list = stepList(selected, bays.workers);
   const mode = ui.mode || "live";
   const filter = ui.filter || "all";
   const wires = deriveRoutingWires(selected, bays.allNodes, mode);
@@ -1208,9 +1212,9 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     smallJob: Boolean(selected.plan?.smallJob),
     ...bays,
     hallNodes,
-    now: nowLine(progress, hallNodes, questEnded(selected.members)),
+    now: nowLine(progress, list, hallNodes, questEnded(selected.members)),
     progress,
-    list: stepList(selected, bays.workers),
+    list,
     wires,
     posts,
     focused,
