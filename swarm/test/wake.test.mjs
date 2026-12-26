@@ -363,7 +363,7 @@ test('wake: a done that changes nothing burns no fix round: nobody is woken, and
   await s.look();
   await s.look();
   assert.deepEqual([s.lane('checker')[0], s.briefs('check').length, s.owed().length], ['todo', 1, 0]);
-  assert.equal(s.told(/Nobody is woken for step 1[^]*changed nothing[^]*swarm_add[^]*lane: "checker"/), 1);
+  assert.equal(s.told(/Nobody is woken for step 1[^]*changed nothing[^]*swarm_add with name: "check"[^]*lane: "checker"/), 1);
 });
 
 test('wake: a dialog in its terminal is said at once, long work after ten minutes, and then the coordinator is asked again', async () => {

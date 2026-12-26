@@ -1161,3 +1161,32 @@ test('word: the report lists a switch as decided for the person only when they d
   const { decided } = decisions.decisionBlocks([post(1, { decision: { person_post: 9 } }), post(2, {}), post(3, { decision: { provider: 'codex' } })], { switches: true });
   assert.deepEqual(decided.map((l) => l.match(/^- #(\d+)/)[1]), ['2', '3']);
 });
+
+test('switch: a pause of one side quest holds the switch of its own agent, and no other', async () => {
+  const s = chats(await running({ quests: TWO.map(({ after, ...q }) => q) }));
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await s.add('build-2', { step: '3', lane: 'builder' }, 'trustc');
+  for (const name of ['build', 'build-2']) s.busy(name);
+  assert.equal((await s.switch('build', 'claude', 'haiku', 'medium')).waits.length, 2, 'both start from the line of build');
+  await s.make('t77').pause(s.id, { terminal: 't77', sideQuest: 'The house' });
+  for (const name of ['build', 'build-2']) s.busy(name, false);
+  await s.tick();
+  assert.deepEqual([s.runs('build'), s.runs('build-2')], ['claude opus high', 'claude haiku medium']);
+});
+
+test('switch: an answer that never came, from the same maker: the chat is asked for its model', async () => {
+  const s = await quest();
+  await s.add('build');
+  await s.call('swarm_read', {});
+  s.chat[s.members().build.chatId].mute = true;
+  const r = await s.switch('build', 'claude', 'haiku', 'high');
+  assert.deepEqual([r.switched.length, r.skipped], [1, []]);
+  assert.match(s.runs('build'), /^claude haiku/);
+});
+
+test('switch: the board says that somebody starts with the new line only when nobody is at work for it', async () => {
+  const s = await quest();
+  await s.add('build');
+  await s.switch('build', 'claude', 'haiku', 'medium');
+  assert.equal(s.posts().filter((p) => /starts with/.test(p.text)).length, 0);
+});
