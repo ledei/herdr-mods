@@ -58,6 +58,21 @@ If a check does not fit the work, skip it and say why: `skipped: [{ check, why }
 - **Before the report**, one full round on the final commit. Each unnoticed fault a person could meet stands in the report.
 - **Words:** "tested" means tests or a person's try showed it; "proven" only when every case was run and counted, or a model has it.
 
+## The order of a step
+
+Find everything first, then fix it once. Faults that are found and fixed one at a time cost a new round of testing each.
+
+1. **Build.** The builder runs its own tests, plants its faults and hands over one commit.
+2. **Look.** Checker and prover look at that commit at the same time, each on its own: one follows the plan, one tries to break it. Neither stops at the first fault. Each sends one full list. With only one tester, that one does both.
+3. **Sort.** Whoever runs the step waits for both lists. Serious is what loses work, gives a wrong answer, locks someone out, shows data to the wrong person, or breaks something the plan promises. The rest goes on the list of leftovers.
+4. **Fix.** The builder fixes all the serious ones in one round, and runs only the tests of the code it changed.
+5. **Look again,** both, only at the fix and what it touches.
+6. **Everything once.** The whole test suite runs once, before the merge.
+
+A second fix round is only for a serious fault that is left. The limit on fixes stays.
+
+With side quests the tool records one at a time: the merge, then the checker, then the prover. There the two look at the builder's branch before the merge and send plain messages. After the merge a checker and a prover each confirm the merged commit in short, with runs of their own, and that is what counts.
+
 ## A proof
 
 "It works" counts only with all of these. Send them as `proofs: [{ ... }]` with `swarm_post`, from your own terminal, at most 20 in one post:
