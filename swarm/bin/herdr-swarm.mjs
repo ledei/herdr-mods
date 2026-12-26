@@ -112,6 +112,7 @@ const HAND_OVER_MS = 3000; // so often a tool process looks what waits, and says
 const ALIVE_MS = 15_000; // for so long after it said so
 const CLAIM_MS = 90_000; // a claim this old: its send never ended, so another process takes it over
 const SWITCH_MS = 3 * 60_000; // a switch claimed this long ago has ended, whatever became of it
+const ASK_AGAIN_MS = 20_000; // a chat that was at work although hc said that it rests is asked again after this long
 const HOLD_MS = 2 * 60_000; // so long posts let a switch go first once its agent rests: a chat that refuses for ever must not keep them
 const SEND_MS = 70_000; // hc waits up to 60 s for a draft the person is writing
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
@@ -1261,7 +1262,7 @@ export function createServer({
     const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
     const state = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
     const model = state?.model?.id;
-    return { effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
+    return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
   }
 
   /** Sets a chat's effort and reads it back. Throws when the chat does not take it. "none" sets nothing: then the model may not have any level. */
@@ -1627,6 +1628,7 @@ export function createServer({
       provider,
       model,
       ...(effort ? { effort } : {}),
+      ...(start?.post ? { choice: start.post } : {}), // the post of the person its model comes from
       workspace,
       ...(stepArg ? { step: stepArg } : {}),
       ...(seat ? { startedBy: seat.lead, ...(seat.lane ? { lane: seat.lane } : {}) } : {}),
@@ -1655,7 +1657,7 @@ export function createServer({
     delete membersBefore.members?.[name]; // a new agent: its whole record, whatever was saved about the one before it
     withSwarmLock(appHome, swarmId, () => {
       commitMembersDiff(swarmId, membersBefore, membersData);
-      if (start?.planned && !isGone(swarmId)) switchedMeanwhile(swarmId, name, start);
+      if (!isGone(swarmId)) putInLine(swarmId, name, start?.post);
     });
     if (isGone(swarmId)) throw new Error('the quest was closed'); // runSwarmAdd ends the terminal
     place.undo = null; // it is in the list now
@@ -3649,14 +3651,27 @@ export function createServer({
     return isChecker(role) ? lists.tasks.every((t) => over(t, ['checker', 'prover'])) : null;
   }
 
-  /** An agent that was being started while the person switched its line has the old model: it switches like one that was there. Under the lock. */
-  function switchedMeanwhile(id, name, start) {
-    const line = switchesOf(readRun(appHome, id)).lines[start.planned];
-    if (!line || line.post === start.post) return;
-    const { provider, model, effort, post, why = '', anyone = false } = line;
+  /** What the person chose for this agent's line and it never got, or null. `has`: the post its model comes from. */
+  function owedSwitch(id, name, has) {
+    const run = readRun(appHome, id);
+    const planned = lineIn(linesNow(readPlan(appHome, id).agents ?? {}, switchesOf(run)), name);
+    const line = switchesOf(run).lines[planned];
+    return line && line.post !== has ? { ...line, planned } : null;
+  }
+
+  /**
+   * An agent that was being started while the person switched its line, or that gets its next brief after that, has the old
+   * model: it switches like one that was there. What waits for an older agent of its name goes. Under the lock.
+   */
+  function putInLine(id, name, has) {
+    const line = owedSwitch(id, name, has);
+    if (!line && !switchesOf(readRun(appHome, id)).waiting.some((w) => w.name === name)) return;
     updateRun(appHome, id, (r) => {
-      r.switches = switchesOf(r);
-      r.switches.waiting.push({ name, line: start.planned, to: { provider, model, effort }, post, why, anyone, at: now() });
+      const s = r.switches = switchesOf(r);
+      s.waiting = s.waiting.filter((w) => w.name !== name);
+      if (!line) return;
+      const { planned, provider, model, effort, post, why = '', anyone = false } = line;
+      s.waiting.push({ name, line: planned, to: { provider, model, effort }, post, why, anyone, at: now() });
     });
   }
 
@@ -3757,7 +3772,9 @@ export function createServer({
         const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
         if (paused && !atOnce) return true;
         const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
-        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) return true;
+        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; return true; }
+        w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
+        if (w.askAt > now() && !atOnce) return true;
         const finished = finishedWhy(w.name, m, posts, lists);
         if (finished) { done.push({ name: w.name, reason: finished, w }); return false; }
         const stop = quotaStop(plan)(w.to.provider, w.to.model);
@@ -3767,14 +3784,13 @@ export function createServer({
           return true;
         }
         w.claim = { at: now(), pid: process.pid };
-        w.tried ??= now();
         mine.push({ w: { ...w }, m, terminal, paused, hc: live[terminal] });
         return true;
       });
+      for (const d of done) tellNotSwitched(id, d); // before it is out of the line: one that dies in between says it twice, and never not at all
       updateRun(appHome, id, (r) => { r.switches = { ...switchesOf(r), waiting: keep }; });
       return mine;
     });
-    for (const d of done) tellNotSwitched(id, d);
     for (const d of due) switching.add(`${id}/${d.w.name}`);
     const went = await Promise.all(due.map(async (d) => {
       try { return await carryOne(id, d); } finally {
@@ -3786,14 +3802,18 @@ export function createServer({
     return [...done, ...went.filter(Boolean)].map(({ name, switched, reason }) => ({ name, ...(switched ? { switched } : { reason }) }));
   }
 
-  /** Under the lock: the entry this process claimed leaves the line when `over` says so and no newer choice took its place; else it only loses the claim. */
+  /** The entry this process claimed leaves the line when `over` says so and no newer choice took its place; else it only loses the claim. */
   function dropWaiting(id, w, over = () => true) {
     try {
       updateRun(appHome, id, (r) => {
         const s = r.switches = switchesOf(r);
         const is = s.waiting.find((x) => x.name === w.name && x.claim?.pid === w.claim.pid && x.claim.at === w.claim.at);
         if (!is) return false;
-        if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is); else delete is.claim;
+        if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is);
+        else {
+          delete is.claim;
+          if (is.post === w.post) is.askAt = now() + ASK_AGAIN_MS;
+        }
       });
     } catch {} // the quest was removed meanwhile
   }
@@ -3813,20 +3833,23 @@ export function createServer({
     const chatId = await resolveWorkerChatId(m, hc);
     if (!chatId) return refused('its chat is not known');
     const [model, effort] = [to.model === 'default' ? null : to.model, ['default', 'none'].includes(to.effort) ? null : to.effort];
-    const same = to.provider === m.provider;
+    // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
+    const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
+    const same = (before.provider ?? m.provider) === to.provider;
+    const itHas = (runs) => runs.provider === to.provider && (isModel(to.model, runs.model) ?? !same);
     // It goes on by itself only when it had stopped at its limit: one that rests has said what it had to say.
-    const stopped = Boolean((await inspectWorker({ ...m, chatId }, hc))?.rateLimit);
-    const goesOn = !paused && (w.goOn ?? stopped);
+    const goesOn = !paused && ((itHas(before) ? null : w.goOn) ?? Boolean(seen?.rateLimit));
     const host = (...args) => exec(resolveHostBin(), ['op', '--chat', chatId, '--state-dir', chatStateDir(), ...args], { timeout: 65000, allowFail: true });
     const mode = m.bypass ? bypassModeFor(to.provider) : null;
     const r = await host('switch_provider', JSON.stringify({ provider: to.provider, continueNow: goesOn && !same, ...(model ? { model } : {}), ...(effort && !same ? { thinking: effort } : {}), ...(mode ? { mode } : {}) }));
     if (r.code !== 0) {
       const why = (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 300);
-      return /while .* is working|already in progress/i.test(why) ? null : refused(`its chat refused: ${why}`);
+      const is = await runsNow(chatId); // an answer that never came is no refusal: it may have switched
+      if (!itHas(is)) return !is.provider || /while .* is (working|open)|in progress/i.test(why) ? null : refused(`its chat refused: ${why}`);
     }
     // In the same program the switch would undo nothing when only the effort is refused, so that is asked by itself.
     if (same && effort) await host('set_thinking', JSON.stringify({ level: effort }));
-    if (!same) await exec('hc', ['label', terminal, `herdr-chat.provider=${to.provider}`], { timeout: 5000, allowFail: true });
+    if (to.provider !== m.provider) await exec('hc', ['label', terminal, `herdr-chat.provider=${to.provider}`], { timeout: 5000, allowFail: true });
     const runs = await runsNow(chatId);
     const odd = [
       ...(effort && runs.effort !== effort ? [`It runs ${runs.effort ?? 'an effort its chat does not say'}, not ${effort}`] : []),
@@ -3838,7 +3861,7 @@ export function createServer({
       if (!is || is.status === 'killed' || !sameAgent(m, is)) { dropWaiting(id, w); return null; }
       const at = now();
       const from = { provider: is.provider, model: is.model ?? 'default', effort: is.effort ?? 'default' };
-      patchRecord(id, name, { provider: to.provider, model, effort: effort ?? undefined, chatId, rateLimit: null, switchHistory: [...(is.switchHistory ?? []), { from: from.provider, to: to.provider, model, effort: to.effort, reason: w.why || null, person_post: post, at, checkpointPrepared }] });
+      patchRecord(id, name, { provider: to.provider, model, effort: effort ? runs.effort ?? effort : undefined, choice: post, chatId, rateLimit: null, switchHistory: [...(is.switchHistory ?? []), { from: from.provider, to: to.provider, model, effort: to.effort, reason: w.why || null, person_post: post, at, checkpointPrepared }] });
       const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${odd ? `. ${odd}` : ''}`;
       const entry = appendPost(appHome, id, { ts: at, from: 'coordinator', to: [], text, channel: 'system', kind: 'switched', decision: { kind: 'switched', person_post: post } });
       seatBack(id, [name]);
@@ -3980,12 +4003,6 @@ export function createServer({
         continue;
       }
 
-      const stop = requestedProvider !== 'auto' && quotaStop(plan)(targetProvider, args.model ?? null);
-      if (stop) {
-        skipped.push({ name: wName, reason: stop.text });
-        continue;
-      }
-
       let model = args.model ? String(args.model) : null;
       const clashOf = (to) => rivalClash(withSwitches(plan), membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan), apart: !args.model });
       const clash = clashOf({ provider: targetProvider, model });
@@ -4001,6 +4018,11 @@ export function createServer({
         }
         targetProvider = fit.provider;
         model = fit.model === 'default' ? null : fit.model;
+      }
+      const stop = requestedProvider !== 'auto' && quotaStop(plan)(targetProvider, model);
+      if (stop) {
+        skipped.push({ name: wName, reason: stop.text });
+        continue;
       }
 
       const chatId = await resolveWorkerChatId(m, liveMap[m.terminal]);
@@ -5386,12 +5408,15 @@ export function createServer({
   /** Somebody who had this lane of this step before, and rests: it gets the next round in the chat and worktree it has. */
   async function wakeAgain(args, place, member, terminals, plan) {
     const { id, name, seat } = place;
-    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: member.provider, model: member.model, again: true });
+    const owed = owedSwitch(id, name, member.choice);
+    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: (owed ?? member).provider, model: (owed ?? member).model, again: true });
     const text = `@${name} [${member.role}] ${String(args.brief)}`;
     let entry = null;
     // On the board before its lane runs: when this is cut off in between, there is a brief to read.
     const refused = confirmPlace(place, () => { entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
+    withSwarmLock(appHome, id, () => putInLine(id, name, member.choice));
+    await carrySwitches(id, { only: [name] }); // before its brief. One that cannot be switched works on as it is, and the board says why
     await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.`)], { timeout: 10000 });
     withSwarmLock(appHome, id, () => {
       const is = readMembers(appHome, id)?.members?.[name];

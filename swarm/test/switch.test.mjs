@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { BIN, setup, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
+import { BIN, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { updateRun } from '../lib/store.mjs';
@@ -391,7 +391,7 @@ function chats(s) {
   s.chat = {};
   s.ops = [];
   const of = (args) => (s.chat[args[args.indexOf('--chat') + 1]] ??= { provider: 'claude', model: 'opus', effort: 'medium' });
-  s.hooks['host inspect'] = (args) => { const c = of(args); return said({ state: { phase: c.busy ? 'working' : 'idle', thinking: c.effort, model: c.model && { id: c.model }, ...(c.limit ? { rateLimit: { message: 'limit' } } : {}) } }); };
+  s.hooks['host inspect'] = (args) => { const c = of(args); return said({ state: { phase: c.busy ? 'working' : 'idle', provider: c.provider, thinking: c.effort, model: c.model && { id: c.model }, ...(c.limit ? { rateLimit: { message: 'limit' } } : {}) } }); };
   s.hooks['host op'] = async (args) => {
     const c = of(args);
     const what = args.includes('switch_provider') ? 'switch_provider' : 'set_thinking';
@@ -401,7 +401,7 @@ function chats(s) {
     if (c.busy) return { code: 1, stdout: '', stderr: 'herdr-chat-host: Cannot switch provider while Claude is working. Wait for the turn to finish or press Esc first.' };
     if (c.refuse) return { code: 1, stdout: '', stderr: c.refuse };
     if (what === 'set_thinking') { if (!c.keeps) c.effort = asked.level; } else Object.assign(c, asked.provider === c.provider ? { model: asked.model ?? c.model } : { provider: asked.provider, model: asked.model ?? null, effort: c.keeps ? 'medium' : asked.thinking ?? null });
-    return said({ ok: true });
+    return c.mute ? { code: 1, stdout: '', stderr: 'timed out' } : said({ ok: true });
   };
   s.of = (name) => s.chat[s.members()[name].chatId];
   s.runs = (name) => { const { provider, model, effort } = s.members()[name]; return [provider, model ?? 'default', effort ?? 'default'].join(' '); };
@@ -458,6 +458,7 @@ test('switch: one at rest is switched at once, keeps its files and is not sent o
   const odd = await s.switch('build', 'claude', 'opus', 'max');
   assert.equal(odd.switched[0].effort, 'medium');
   assert.match(odd.switched[0].note, /runs medium, not max/);
+  assert.equal(s.runs('build'), 'claude opus medium', 'the list says what it really runs');
   assert.match(s.switched()[1].text, /runs medium, not max/);
 });
 
@@ -502,9 +503,12 @@ test('switch: hc says at rest and the chat says at work: it waits on, without a 
   await s.tick();
   await s.tick();
   assert.equal(s.posts().length, posts);
+  assert.equal(s.ops.length, 1, 'and the chat is not asked again at each look');
+  s.busy('build');
+  await s.tick();
   s.busy('build', false);
   await s.tick();
-  assert.equal(s.runs('build'), 'codex default default');
+  assert.equal(s.runs('build'), 'codex default default', 'its next rest counts at once');
 });
 
 test('switch: two processes at once switch once', async () => {
@@ -529,11 +533,12 @@ test('switch: a process that died on the way: another one takes over, and what t
   await s.tick();
   assert.equal(s.ops.length, 0, 'whoever claimed it is still there');
   updateRun(s.appHome, s.id, (r) => { r.switches.waiting[0].claim.pid = 2 ** 22 + 7; });
-  Object.assign(s.of('build'), { provider: 'codex', model: null, effort: null });
+  Object.assign(s.of('build'), { provider: 'codex', model: null, effort: null, limit: true });
   await s.tick();
   assert.equal(s.runs('build'), 'codex default default');
   assert.equal(s.switched().length, 1);
   assert.equal(s.run().switches.waiting.length, 0);
+  assert.match(s.sent('build'), /^Continue\.$/m, 'one that stands at its limit is sent on, whoever switched it');
 });
 
 test('switch: a newer choice takes the place of one that waits, also while that is being carried out', async () => {
@@ -572,8 +577,85 @@ test('switch: it comes before the posts that wait for that agent, and a chat tha
   await s.tick();
   assert.equal(sent(), first + 1);
   s.of('build').busy = false;
+  at += 60_000;
   await s.tick();
   assert.equal(s.runs('build'), 'codex default default', 'and it still waits for its moment');
+});
+
+test('switch: a model without quota while it waits: that is told once, posts are not kept for it, and it switches when the quota is back', async () => {
+  let at = Date.now();
+  const s = await quest({}, { now: () => at });
+  const usage = (percent) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': { codex: { installed: true, report: { status: 'ok', observedAt: at / 1000, windows: [{ id: 'week', short: 'w', long: 'week', percent, resetsAt: at / 1000 + 86400 }] } } } }));
+  await s.add('build');
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  const { seq } = await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'look at this next' });
+  updateRun(s.appHome, s.id, (r) => { r.waiting = [{ seq, to: 'build' }]; });
+  const sent = () => s.sent('build').split('look at this next').length - 1;
+  const first = sent();
+  usage(100);
+  s.busy('build', false);
+  await s.tick();
+  at += 3 * 60_000;
+  usage(100);
+  await s.tick();
+  assert.equal(sent(), first + 1);
+  assert.equal(s.posts().filter((p) => /was not switched[^]*quota of codex/.test(p.text)).length, 1);
+  assert.equal(s.ops.length, 0);
+  usage(10);
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+});
+
+test('switch: the chat switched, but its answer never came: it is asked what it runs, and the board does not say that it refused', async () => {
+  const s = await quest();
+  await s.add('build');
+  await s.call('swarm_read', {});
+  s.chat[s.members().build.chatId].mute = true;
+  const r = await s.switch('build', 'codex', 'default', 'default');
+  assert.deepEqual([r.switched.length, r.skipped], [1, []]);
+  assert.equal(s.runs('build'), 'codex default default');
+  assert.equal(s.posts().filter((p) => /was not switched/.test(p.text)).length, 0);
+});
+
+test('switch: a chat that is open in its own terminal screen is waited for', async () => {
+  const s = await quest();
+  await s.add('build');
+  await s.call('swarm_read', {});
+  s.chat[s.members().build.chatId].refuse = 'herdr-chat-host: Cannot switch provider while Claude is open in its terminal UI.';
+  const r = await s.switch('build', 'codex', 'default', 'default');
+  assert.deepEqual([r.waits.length, r.skipped], [1, []]);
+});
+
+test('switch: a new agent of the same name has nothing to do with a switch that waited for the one before it', async () => {
+  const s = await quest();
+  await s.add('build');
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  await s.call('swarm_kill', { name: 'build' });
+  await s.add('build');
+  assert.equal(s.runs('build'), 'codex default default', 'it starts so');
+  await s.tick();
+  assert.equal(s.switched().length, 0);
+  assert.equal(s.run().switches.waiting.length, 0);
+});
+
+test('switch: a builder whose step is sent back gets what the person chose meanwhile, before its new brief', async () => {
+  const s = chats(await running());
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': 'a\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check', `NOT VERIFIED ${a.head()} step 1: it breaks`, { kind: 'review' });
+  updateRun(s.appHome, s.id, (r) => { r.switches = { ...agents.switchesOf(r), lines: { build: { ...TO_CODEX } } }; });
+  let ran = null;
+  s.slow = async () => { ran = s.sent('build').includes('mend it'); };
+  const again = await s.call('swarm_add', { name: 'build', brief: 'mend it', task: 't', step: '1', lane: 'builder' }, 'housec');
+  assert.equal(again.again, true);
+  assert.equal(s.runs('build'), 'codex default default');
+  assert.equal(ran, false, 'the switch came first');
+  assert.match(s.sent('build'), /mend it/);
 });
 
 test('switch: not during a pause, and at Resume before anybody is woken', async () => {
