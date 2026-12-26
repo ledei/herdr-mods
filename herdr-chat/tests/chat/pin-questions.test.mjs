@@ -887,10 +887,9 @@ test("pin questions: Change brings the person's own words back into the field", 
 
 test("pin questions: an older host's text card keeps its words through a redraw", () => {
   const rec = { id: "d1", kind: "input", title: "Name?" };
-  const v = asked(rec);
-  v.set(null);
+  const v = chat(null, { dialog: dlg(rec) });
   chatField(v, "v").type("half");
-  v.set(null);
+  v.set(null); // the host tells of something else
   assert.equal(chatField(v, "v").value(), "half");
 });
 
