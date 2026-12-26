@@ -198,6 +198,7 @@ test("one folder is one canvas, however its path is spelled", { skip: process.pl
 
 test("many refused agents never push the pause itself out of the request files", async (t) => {
   const A = await setup(t), a = await A.open("a");
+  await A.shell(a.id);
   await A.agent("board", move(a.id, 1));
   await A.stepIn(a.id);
   for (let i = 0; i < 12; i++) await A.agent("board", move(a.id, 2), `t2${i}`);
