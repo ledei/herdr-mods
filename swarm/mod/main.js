@@ -193,6 +193,7 @@ export default class SwarmStudio extends View {
     this.feedKey = "";
     this.lastWalk = Date.now();
 
+    this.notSent = new Map(); // by quest: words that could not be sent while the person wrote on
     this.composerInput = InputState.new({ placeholder: "Message the team…" });
     this.composerInput.on("submit", (_e, cx) => {
       // Enter with the @ list open picks its first agent instead of posting.
@@ -1149,7 +1150,11 @@ export default class SwarmStudio extends View {
     if (!raw || st.empty || !st.canPost || this.busyAction) return; // something else runs: the words wait in the box
     const text = postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name));
     this.composerInput.set_value("");
-    const back = () => { if (!this.composerInput.value().trim()) this.composerInput.set_value(raw); }; // not sent: back in the box, unless they wrote on
+    // Not sent: back in the box. When they wrote on, the box is theirs, and the words wait above it.
+    const back = () => {
+      if (!this.composerInput.value().trim()) this.composerInput.set_value(raw);
+      else this.notSent.set(st.swarmId, [this.notSent.get(st.swarmId), raw].filter(Boolean).join(" "));
+    };
     if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx, null, back);
     else this.runSwarmArgs(["post-person", st.swarmId, text], "Post", cx, null, back); // as the person: wakes the coordinator too
   }
@@ -2329,6 +2334,13 @@ export default class SwarmStudio extends View {
     const preview = previewOf(newest);
     const newestNode = newest ? nodeOf(newest.from) : null;
     const hasText = this.composerInput.value().trim().length > 0 && !this.busyAction;
+    const notSent = this.notSent.get(st.swarmId);
+    const putBack = (cx) => {
+      const words = this.notSent.get(st.swarmId); // none on the second press of a double press
+      this.notSent.delete(st.swarmId);
+      if (words) this.composerInput.set_value([words, this.composerInput.value()].filter(Boolean).join(" "));
+      cx.notify();
+    };
     // Same anatomy as the chat's composer: rounded 20 card, input on top, one 34px footer row,
     // a 32px rounded-10 send button that turns solid once there is text.
     const sendBtn = h_flex().id("comp-send").flex_none().w(32).h(32).rounded(10).items_center().justify_center()
@@ -2346,6 +2358,10 @@ export default class SwarmStudio extends View {
           .child(div().flex_none().text_size(10.5).text_color(p.dim).child(preview.age))] : [])
         .child(v_flex().w_full().rounded(20).px(10).pt(12).pb(10).gap(6).border_1().border_color(hexAlpha(p.border, 0.9)).bg(p.card).shadow_sm()
           .children(chipEl ? [h_flex().w_full().gap(6).items_center().child(chipEl)] : [])
+          .children(notSent ? [h_flex().id("not-sent").w_full().px(4).gap(8).items_center().text_size(12)
+            .child(div().flex_none().font_semibold().text_color(p.bad).child("Not sent"))
+            .child(div().flex_1().min_w(0).truncate().text_color(p.muted).child(notSent))
+            .child(this.goPill(p, { id: "not-sent-back", label: "Put back", plain: true }, false, putBack))] : [])
           .child(Input.new(this.composerInput).w_full().h(30).px(4).text_size(13.5))
           .child(h_flex().w_full().h(34).gap(8).items_center()
             .child(hideBtn)

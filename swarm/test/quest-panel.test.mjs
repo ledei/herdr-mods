@@ -608,6 +608,38 @@ test("words that the engine never answered for come back too", async () => {
   assert.equal(view.composerInput.value(), "Hello");
 });
 
+test("words that could not be sent while you wrote on stay in reach, and what you write now is not touched", async () => {
+  const other = quest();
+  other.selected.swarmId = "q2";
+  const no = { "it is refused": () => ({ code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" }), "no answer ever comes": () => Promise.reject(new Error("timed out")) };
+  for (const [how, fails] of Object.entries(no)) {
+    const view = await open(quest(), { view: "studio" });
+    let answer;
+    /** Sends what is in the box, writes on, and then the send fails. */
+    const send = async (words, then) => {
+      write(view, words);
+      reply = (a) => (a[0] === "post-person" ? new Promise((r) => { answer = r; }) : null);
+      view.sendBoardPost(cx);
+      write(view, then);
+      answer(fails());
+      await rest();
+      assert.equal(view.composerInput.value(), then, `${how}: what they write now stays as it is`);
+    };
+    await send("First", "Sec");
+    assert.equal(textOf(byId(view.render(cx), "not-sent")), "Not sent First Put back", how);
+    await send("Second", "Third ");
+    assert.equal(textOf(byId(view.render(cx), "not-sent")), "Not sent First Second Put back", `${how}: twice, and both are there`);
+    await poll(view, other);
+    assert.equal(byId(view.render(cx), "not-sent"), null, "it belongs to its own quest");
+    await poll(view, quest());
+    const button = byId(view.render(cx), "not-sent-back");
+    button.on.click({}, cx);
+    button.on.click({}, cx); // a double press
+    assert.equal(view.composerInput.value(), "First Second Third ", `${how}: their own press puts it in front, and nothing is lost`);
+    assert.equal(byId(view.render(cx), "not-sent"), null);
+  }
+});
+
 test("the card stays above the message box when the chat is hidden, and the makers to go on with are buttons that rest too", async () => {
   const members = { quiet: agent("builder", { rateLimit: { message: "Out of quota" } }) };
   const view = await open({ ...crewOf(members), availableProviders: ["claude", "codex"] }, { view: "studio" });
