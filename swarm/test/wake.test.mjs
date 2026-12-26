@@ -409,3 +409,18 @@ test('wake: a checker that passes at last, in a step no prover had yet, leaves t
   assert.deepEqual([s.owed().length, s.told(/prover/)], [0, 0]);
   assert.match((await s.side('next', {}, 'housec')).next.text, /Start a prover for step 1[^]*$/);
 });
+
+test('wake: an agent\'s own tool process that wakes somebody starts no watchdog', async () => {
+  const s = await failed();
+  const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const { terminal, chatId } = s.members().trustc;
+  fs.writeFileSync(path.join(dir, `${chatId}.json`), JSON.stringify({ chat: chatId, terminal, pid: process.pid, startedAt: 1 }));
+  const worker = s.make(terminal, { hostCommandRe: /node/, watchdogMs: 20 });
+  await worker.tick();
+  assert.equal(s.briefs('build').length, 2, 'it woke');
+  const asked = s.calls.length;
+  await new Promise((r) => setTimeout(r, 300));
+  worker.stopWatchdog();
+  assert.equal(s.calls.length, asked, 'nothing in it goes on looking');
+});

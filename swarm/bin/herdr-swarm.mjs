@@ -2116,9 +2116,12 @@ export function createServer({
   /** What waits for a turn to end: what an agent writes in the open chat. The person, the engine and a brief are sent at once. */
   const waitable = (plan, members, entry) => openChat(plan) && !entry.as_person && entry.kind !== 'brief' && entry.channel !== 'brief' && (entry.from === 'coordinator' || Boolean(members[entry.from]));
 
-  const enqueue = (id, seq, names, more) => names.length && updateRun(appHome, id, (run) => {
-    for (const to of names) if (!run.waiting.some((w) => w.seq === seq && w.to === to)) run.waiting.push({ seq, to, ...(more ? { more } : {}) });
+  const enqueue = (id, seq, names, more, { atOnce = false } = {}) => names.length && updateRun(appHome, id, (run) => {
+    for (const to of names) if (!run.waiting.some((w) => w.seq === seq && w.to === to)) run.waiting.push({ seq, to, ...(more ? { more } : {}), ...(atOnce ? { atOnce } : {}) });
   });
+
+  /** Whether this agent's chat is being switched right now: it refuses what is typed then, so that waits in the queue. */
+  const inSwitch = (id, name) => newChat(readPlan(appHome, id)) && claimHolds(switchesOf(readRun(appHome, id)).waiting.find((w) => w.name === name)?.claim);
 
   /**
    * Puts whom `entry` is to reach into `waiting`, under the lock that saved it, and returns their names. Not one without a
@@ -2397,6 +2400,7 @@ export function createServer({
     const known = Object.keys(live).length > 0;
     const status = live[terminal]?.status;
     if (known && !isLiveTerm(live[terminal])) return `waits: the terminal of @${target} is gone, and it gets this when it is back`;
+    if (inSwitch(id, target)) return `waits: @${target} is being switched to another model now, and it gets this right after`;
     if (unseenBy(target, entry, members, readPosts(appHome, id))) return `waits until @${target} has answered`;
     if (waiting.some((w) => w.to === target && w.claim)) return `waits: a post is being sent to @${target} now, and this goes after it`;
     if (status === 'blocked') return `waits until the dialog in the terminal of @${target} is closed`;
@@ -2415,6 +2419,7 @@ export function createServer({
     const full = more ? { ...entry, text: `${entry.text}\n\n${more}` } : entry;
     const waits = waitable(readPlan(appHome, swarmId), membersData.members ?? {}, entry);
     const queued = [];
+    const late = []; // those of them who would hear it at once, were they not being switched
     const delivered = [];
     const skipped = [];
     const terminals = targets.length ? await listHcTerminals() : [];
@@ -2435,7 +2440,9 @@ export function createServer({
         continue;
       }
       await firstWake(swarmId, target, rec);
-      if (waits || saved.includes(target)) {
+      const direct = !waits && !saved.includes(target);
+      if (!direct || inSwitch(swarmId, target)) {
+        if (direct) late.push(target);
         queued.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
         continue;
       }
@@ -2447,7 +2454,8 @@ export function createServer({
       }
     }
 
-    enqueue(swarmId, entry.seq, queued.map((d) => d.target).filter((name) => !saved.includes(name)), more); // else it may be sent by now
+    enqueue(swarmId, entry.seq, queued.map((d) => d.target).filter((name) => !saved.includes(name) && !late.includes(name)), more); // else it may be sent by now
+    enqueue(swarmId, entry.seq, late, more, { atOnce: true });
     await handOver(swarmId); // also what others have waiting and no tool process of their own hands over
     if (queued.length) {
       const left = readRun(appHome, swarmId).waiting;
@@ -3875,7 +3883,9 @@ export function createServer({
    */
   function putInLine(id, name, has) {
     const line = owedSwitch(id, name, has);
-    if (!line && !switchesOf(readRun(appHome, id)).waiting.some((w) => w.name === name)) return;
+    const waits = switchesOf(readRun(appHome, id)).waiting.find((w) => w.name === name);
+    if (!line && !waits) return;
+    if (line && waits?.post === line.post && claimHolds(waits.claim)) return; // it is getting that model right now
     updateRun(appHome, id, (r) => {
       const s = r.switches = switchesOf(r);
       s.waiting = s.waiting.filter((w) => w.name !== name);
@@ -5708,7 +5718,9 @@ export function createServer({
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
     withSwarmLock(appHome, id, () => putInLine(id, name, member.choice));
     await carrySwitches(id, { only: [name] }); // before its brief. One that cannot be switched works on as it is, and the board says why
-    await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.`)], { timeout: 10000 });
+    const where = `Work where you did before (${member.cwd}). End with kind="done" as in your first brief.`;
+    if (inSwitch(id, name)) enqueue(id, entry.seq, [name], where);
+    else await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\n${where}`)], { timeout: 10000 });
     withSwarmLock(appHome, id, () => {
       const is = readMembers(appHome, id)?.members?.[name];
       if (!whoIs(is) || !sameAgent(member, is)) return;

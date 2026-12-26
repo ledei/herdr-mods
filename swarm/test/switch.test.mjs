@@ -1352,3 +1352,86 @@ test('refused: a plan file that is gone is on the board, and not for a call that
   await assert.rejects(s.call('swarm_switch', word), /plan file[^]*can still be used/i);
   assert.match(s.posts().at(-1).text, /^@build was not switched to codex gpt high[^]*plan file/i);
 });
+
+// ---- What nothing noticed when it was taken out ----
+
+/** One look of this agent's own tool process, which can show whose it is: the chat's host is this test's process. */
+const ownLook = (s, name) => {
+  const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const { terminal, chatId } = s.members()[name];
+  fs.writeFileSync(path.join(dir, `${chatId}.json`), JSON.stringify({ chat: chatId, terminal, pid: process.pid, startedAt: 1 }));
+  return s.make(terminal, { hostCommandRe: /node/ }).tick();
+};
+
+test('switch: an agent\'s own tool process carries out the switch of another agent, and never its own', async () => {
+  const s = await quest();
+  for (const name of ['build', 'build-2']) { await s.add(name); s.busy(name); }
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).waits.length, 2);
+  for (const name of ['build', 'build-2']) s.busy(name, false);
+  await ownLook(s, 'build');
+  assert.deepEqual([s.runs('build'), s.runs('build-2')], ['claude opus high', 'codex default default']);
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+});
+
+/** A quest in which @build is being switched, and that takes `ms`: s.during(fn) runs meanwhile, with the clock that far on. */
+async function slowly(ms, during) {
+  let at = Date.now();
+  const s = await quest({}, { now: () => at });
+  await s.add('build');
+  await s.add('read', { workspace: 'reviewer' });
+  s.typed = (what) => s.sent('build').split(what).length - 1;
+  let ran = 0;
+  s.slow = async () => { if (!ran++) { at += ms; await during(s); } };
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+  assert.equal(ran, 1);
+  return s;
+}
+
+test('switch: a post to a chat that is being switched for more than two minutes is typed after that, once', async () => {
+  const s = await slowly(2.5 * 60_000, async (s) => {
+    await s.call('swarm_post', { from: 'read', to: ['build'], text: 'the file is b.js' }, 'read');
+    await s.make('t1').tick();
+    assert.equal(s.typed('the file is b.js'), 0, 'its chat takes nothing now');
+  });
+  await s.tick();
+  await s.tick();
+  assert.equal(s.typed('the file is b.js'), 1);
+});
+
+test('switch: what the person writes to a chat that is being switched is typed after that, once', async () => {
+  let said = null;
+  const s = await slowly(5000, async (s) => {
+    said = await s.make('t77').personPost(s.id, 'make it blue', { terminal: 't77', to: ['build'] });
+    assert.equal(s.typed('make it blue'), 0, 'its chat takes nothing now');
+  });
+  assert.match(said.delivered.find((d) => d.target === 'build').waits, /@build is being switched to another model/);
+  s.status('build', 'working');
+  await s.tick();
+  await s.tick();
+  assert.equal(s.typed('make it blue'), 1, 'also into a turn that runs, as always for the person');
+});
+
+test('switch: a new brief for one that is being switched is typed after that, once', async () => {
+  const s = chats(await running());
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': 'a\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check', `NOT VERIFIED ${a.head()} step 1: it breaks`, { kind: 'review' });
+  const typed = () => s.sent('build').split('mend it').length - 1;
+  let ran = 0;
+  s.slow = async () => {
+    if (ran++) return;
+    await s.call('swarm_add', { name: 'build', brief: 'mend it', task: 't', step: '1', lane: 'builder' }, 'housec');
+    assert.equal(typed(), 0, 'its chat takes nothing now');
+  };
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+  assert.equal(ran, 1);
+  await s.tick();
+  await s.tick();
+  assert.equal(typed(), 1);
+  assert.match(s.sent('build'), /Work where you did before/);
+});
