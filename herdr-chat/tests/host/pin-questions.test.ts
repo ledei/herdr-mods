@@ -668,6 +668,16 @@ test("a question that waits when the conversation changes is not answered into t
   assert.equal((await r.tea(id, { late: true })).results[0].result, "earlier");
 });
 
+test("the conversation is loaded again, or another opens: only a question of the other one is let go, never a permission", async () => {
+  const r = await rig({ session: "/s/one.jsonl" });
+  const id = r.ask("1");
+  r.host.emit({ type: "ask", ask: { id: "perm", kind: "permission", title: "Run it?", choices: [{ id: "allow", label: "Allow", kind: "allow" }] } });
+  await r.op("switch_session", { path: "/s/one.jsonl" });
+  assert.deepEqual([r.q(id).state, r.chat.state.dialogsPending, r.answers], ["waiting", 2, []]);
+  await r.op("switch_session", { path: "/s/other.jsonl" });
+  assert.deepEqual([r.q(id).state, r.chat.state.dialog?.id, r.answers], ["open", "perm", [["1", { cancelled: true }]]]);
+});
+
 test("the agent's program restarts on the same conversation: still its question, also for Claude Code under a new id", async () => {
   for (const provider of ["codex", "claude"]) {
     const { r, id } = await lateQuestion({ provider, session: "/s/one.jsonl" });
@@ -843,6 +853,10 @@ test("the tail: an open question once, what the person won't answer once, and an
   const left = (await r.op("pin_ask", { text: "Tea or coffee?" }, AGENT)).question;
   assert.match(await say("two"), new RegExp(`still open[\\s\\S]*\\[${left}\\] Tea or coffee\\?`));
   assert.equal(await say("three"), "", "it knows");
+  r.run();
+  r.ask("0");
+  r.settle();
+  assert.match(await say("one more"), new RegExp(`\\[${left}\\]`), "a second one: both are listed");
   await r.op("pin_decline", { question: left });
   assert.equal(r.q(left).state, "declined");
   assert.match(await say("four"), /won't answer[\s\S]*Tea or coffee\?/);
