@@ -9,6 +9,7 @@ import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { drawingOf, writeDrawing } from '../lib/diagram.mjs';
 import { addDesign, canvasRoot, designsSha, freezeDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, hasAnswered, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly, unseenBy } from '../lib/gate.mjs';
 import {
@@ -876,6 +877,7 @@ export function createServer({
       alerts.push({ swarmId, seq: entry.seq, delivered, ...(coordRes.unresolved ? { unresolved: coordRes.reason } : {}), ...diag });
     }
     stopWatchdogIfEmpty();
+    for (const id of watchedSwarms.keys()) if (!opts.swarmId || opts.swarmId === id) await redraw(id);
     return alerts;
   }
 
@@ -2294,6 +2296,7 @@ export function createServer({
     for (const { id, seat } of seats) {
       await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
       await carryWakes(id, seat).catch((e) => questLog.log('status', { swarmId: id, why: 'wake', error: e.message }));
+      await redraw(id);
     }
   }
 
@@ -6042,7 +6045,8 @@ export function createServer({
 
   const toolMap = new Map(TOOLS.map((t) => [t.name, t]));
 
-  const callTool = (name, rawArgs) => questLog.tool(name, rawArgs, () => callToolRaw(name, rawArgs));
+  const ONLY_READS = ['swarm_read', 'swarm_list', 'swarm_models'];
+  const callTool = redrawn((name, rawArgs) => questLog.tool(name, rawArgs, () => callToolRaw(name, rawArgs)), (name, rawArgs) => (ONLY_READS.includes(name) ? null : rawArgs?.swarm_id));
   async function callToolRaw(name, rawArgs = {}) {
     const t = toolMap.get(name);
     if (!t) throw new Error(`Unknown tool "${name}"`);
@@ -6222,6 +6226,52 @@ export function createServer({
     } catch (e) { return { error: e.message }; }
   }
 
+  // ---- The drawing of who does what (lib/diagram.mjs) ----
+
+  const drawingDir = (id) => path.join(swarmDir(appHome, id), 'drawing');
+
+  /** Makes the drawing from the plan and the agents as they are now. Returns { canvas }, the folder Atelier opens. */
+  async function diagram(id) {
+    const plan = readPlan(appHome, id);
+    if (!plan) throw new Error(`No quest ${id}.`);
+    const { members = {}, coordinator } = readMembers(appHome, id);
+    const terminals = await listHcTerminals();
+    const live = liveMapFrom(terminals);
+    const posts = readPosts(appHome, id);
+    let lists = null, draft = plan, steps = [];
+    try { lists = readLists(appHome, id, plan); } catch {}
+    try { draft = draftOf(id, plan).plan; steps = planFileSteps(plan); } catch {} // planNowOf says what cannot be read
+    const planNow = planNowOf(id, plan, members);
+    const stateOf = (name, m) => {
+      const t = live[m.terminal];
+      if (isLiveTerm(t) && t.status === 'blocked') return 'blocked';
+      if (isLiveTerm(t) && ['working', 'starting'].includes(t.status)) return 'working';
+      if (finishedWhy(name, m, posts, lists, plan)) return 'done';
+      return terminals.length && !isLiveTerm(t) ? 'stopped' : 'resting'; // hc that says nothing stops nobody
+    };
+    return {
+      canvas: writeDrawing(drawingDir(id), drawingOf({
+        planNow, steps, lists, coordinator,
+        reasons: Object.fromEntries(Object.entries(draft.agents ?? {}).map(([name, line]) => [name, line.reason])),
+        members: Object.entries(members).filter(([, m]) => m && m.status !== 'killed').map(([name, m]) => ({ name, role: m.role, provider: m.provider, model: m.model, effort: m.effort, state: stateOf(name, m) })),
+        over: Object.entries(planNow.lines ?? {}).filter(([line, { role }]) => lineOver(plan, lists, line, role)).map(([line]) => line),
+      })),
+    };
+  }
+
+  /** Makes the drawing anew, when somebody has asked for one. Nothing it hangs on may fail because of it. */
+  async function redraw(id) {
+    try {
+      if (fs.existsSync(path.join(drawingDir(id), 'canvas.json'))) await diagram(id);
+    } catch (e) { questLog.log('status', { swarmId: id, why: 'drawing', error: e.message }); }
+  }
+  /** `run`, and then the drawing of the quest it was about. */
+  function redrawn(run, idOf = (id) => id) {
+    return async (...args) => {
+      try { return await run(...args); } finally { if (idOf(...args)) await redraw(idOf(...args)); }
+    };
+  }
+
   async function studioSnapshot(args, mark) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
@@ -6364,9 +6414,10 @@ export function createServer({
     runStudioSnapshot,
     answerChatDialog,
     mergeWorker,
-    approve: runSwarmApprove,
-    pause: runPause,
-    personPost: runPersonPost,
+    approve: redrawn(runSwarmApprove),
+    pause: redrawn(runPause),
+    personPost: redrawn(runPersonPost),
+    diagram,
     keepRecord,
     design: runSwarmDesign,
     runWatchdogTick,
@@ -6401,6 +6452,7 @@ Usage:
                                        Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
   herdr-swarm models                   Show available providers & claude/agy/codex models
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
+  herdr-swarm diagram <swarm_id>       Draw who does what and print where: an Atelier canvas in the quest's folder
   herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
   herdr-swarm read <swarm_id> [since]  Read board posts since sequence number
   herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model] [reason]  Switch worker(s) seamlessly to another provider/model
@@ -6435,6 +6487,16 @@ async function runCli(argv) {
     try {
       const data = await srv.callTool(name, args);
       console.log(JSON.stringify({ ok: true, data }, null, 2));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify(failure(e), null, 2));
+      return 1;
+    }
+  }
+  if (cmd === 'diagram') {
+    if (!argv[1]) throw new Error('usage: herdr-swarm diagram <swarm_id>');
+    try {
+      console.log(JSON.stringify({ ok: true, data: await srv.diagram(argv[1]) }, null, 2));
       return 0;
     } catch (e) {
       console.log(JSON.stringify(failure(e), null, 2));
