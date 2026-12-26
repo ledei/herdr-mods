@@ -986,6 +986,19 @@ test("pin questions: in a window too low for the line and the button, a private 
   assert.equal(sent(v).at(-1).question, "s");
 });
 
+test("pin questions: the line and the button fit a window of just their height, and not one a px lower", async () => {
+  for (const [h, n] of [[287, 1], [286, 0]]) { // 24 round the card, 34 inside it, 104 of head, 12, then 12 + 57 + 8 + 36
+    const v = chat([secret("s")]);
+    v.pinCard.h = h;
+    open(v);
+    await fill(v, "s");
+    measured(v);
+    assert.equal(Boolean(byId(card(v), "pins-warn")), n === 1, `${h}`);
+    await press(v, "pins-send");
+    assert.equal(sent(v).length, n, `${h}`);
+  }
+});
+
 // ---------------------------------------------------------------- Enter in the chat sends what was picked or typed
 
 test("pin questions: a pick in the pin, then Enter in the empty composer, sends that pick", async () => {
@@ -1083,6 +1096,12 @@ test("pin questions: the dot stays while only the Questions tab was seen; the po
   await press(v, "pins-seg-poster");
   assert.equal(ops(v, "pin_seen").length, 1);
   assert.deepEqual(v.pinCard.marks, ["Goal: new"], "they stay while the card is open");
+});
+
+test("pin questions: a count with no lines to mark is seen too, once the poster is on screen", () => {
+  const v = chat([], { pins: { poster: "Goal", unseen: 2 } }); // pinned messages count, and mark nothing
+  open(v);
+  assert.equal(ops(v, "pin_seen").length, 1);
 });
 
 test("pin questions: a press on the card of A, when B has taken its place, answers nothing", async () => {
