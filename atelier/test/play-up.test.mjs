@@ -146,6 +146,19 @@ test("the board you play moves up", { skip: noChrome, timeout: 400000 }, async (
     up(was, await r.at(), "once it is up");
   });
 
+  await t.test("a press held in the played board itself holds the lift too", async (t) => {
+    const r = await rig(t);
+    await r.play();
+    const was = await r.at();
+    await r.v.mouse("mousePressed", 300, was.y + 150, { button: "left", clickCount: 1 });
+    await new Promise((q) => setTimeout(q, 200)); // the board's word reaches the shell
+    await r.v.ev(`document.getElementById("tb-tweaks").click()`);
+    await until(() => r.v.ev(`document.querySelectorAll(".tweaks .tw").length`), "its rows show");
+    same(await r.at(), was, "not under the finger");
+    await r.v.mouse("mouseReleased", 300, was.y + 150, { button: "left", clickCount: 1 });
+    await until(async () => (await r.at()).y < was.y - 20, "once it is up");
+  });
+
   await t.test("an agent's move stays; Back goes to a place without the lift, and nothing is lifted again", async (t) => {
     const r = await rig(t);
     const { was, now } = await r.lifted();
