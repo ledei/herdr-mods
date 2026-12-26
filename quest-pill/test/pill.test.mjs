@@ -280,40 +280,123 @@ test("item 8: Quest completed shows only in the chat that completed it; dot puls
   } finally { hooks.deregister(); }
 });
 
-test("council: a plan awaiting approval shows in the coordinator chat with Approve plan, which runs the CLI approve (not call)", async () => {
+/** A quest before the building or after it, as the Quest panel sends it. `more` goes on the snapshot. */
+const STAGE = (stage, more = {}, chat = ["t1"]) => {
+  const { plan, members = {}, ...rest } = more;
+  const selected = { swarmId: "q1", coordinatorTerminal: "t1", plan: { title: "Auth refactor", stage, rules: 1, ...plan }, posts: [], members, ...rest };
+  return JSON.parse(JSON.stringify(questSummary(selected, assignBays(selected).workers, chat)));
+};
+const crew = (status, over = {}) => ({ role: "scout", provider: "claude", workspace: "reviewer", status, briefSeq: 1, terminal: "t9", chatId: "chat9", live: { state: "live", status }, ...over });
+const says = (seq, from, kind = "done", text = "I read it.") => ({ seq, ts: seq, from, to: ["coordinator"], kind, text });
+const PLAN_WAITS = { plan: { council: { state: "awaiting_approval", planSha: "ab12" } } };
+
+test("the bar approves no plan: it says that one is ready, and Read plan opens it in the Quest panel beside this chat", async () => {
   const { view, cx, hooks } = await setup();
   try {
-    const waiting = { ...quest([]), awaitingApproval: true, canApprove: true, complete: false };
-    globalThis.__shared["swarm.quest"] = { [KEY]: waiting };
-    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
-    let el = view.render(cx);
-    assert.match(textOf(el), /Council: plan awaiting approval \| Auth refactor \| Approve plan/);
-    const btn = byId(el, "qp-approve");
-    btn.handlers.click({}, cx);
-    btn.handlers.click({}, cx);
-    assert.match(textOf(view.render(cx)), /Approving…/);
+    const old = { ...quest([]), awaitingApproval: true, canApprove: true, complete: false, planSha: "ab12" }; // what an older Quest panel left behind
+    for (const q of [STAGE("council", PLAN_WAITS), old]) {
+      globalThis.__exec = [];
+      delete globalThis.__shared["swarm.focus"];
+      const el = show(view, cx, q);
+      assert.match(textOf(el), /^Plan ready \| Auth refactor \| Read plan/);
+      assert.equal(byId(el, "qp-approve"), null);
+      assert.equal(view.approve, undefined, "no way in at all");
+      assert.ok(byId(el, "qp-dot").calls.some((c) => c[0] === "bg" && c[1] === "#blocked"), "red: it waits for you");
+      globalThis.__reply = { code: 0, stdout: "{}", stderr: "" };
+      const before = Date.now();
+      byId(el, "qp-act").handlers.click({}, cx);
+      await flush();
+      assert.deepEqual(globalThis.__exec, [["/h/bin/herdr-panel", ["open", "quest", "--terminal", "t1"], { timeout: 8000 }]]);
+      const { at, ...focus } = globalThis.__shared["swarm.focus"];
+      assert.deepEqual(focus, { swarmId: "q1", terminal: "t1", view: "plan" });
+      assert.ok(at >= before);
+    }
+    globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "No panel here\nmore" }), stderr: "" };
+    byId(view.render(cx), "qp-act").handlers.click({}, cx);
     await flush();
-    assert.equal(globalThis.__exec.length, 1, "no double press");
-    assert.deepEqual(globalThis.__exec[0], ["/h/bin/herdr-swarm", ["approve", "q1"], { timeout: 30000 }], "no sha known: neither the flag nor an empty value");
-    // refused: first error line, button back
-    globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "Council is not awaiting approval\nmore" }), stderr: "" };
-    byId(view.render(cx), "qp-approve").handlers.click({}, cx);
-    await flush();
-    el = view.render(cx);
-    assert.equal(textOf({ __node: byId(el, "qp-error") }), "Council is not awaiting approval");
-    assert.ok(byId(el, "qp-approve"));
-    // a worker chat or another chat sees the state but never the button
-    globalThis.__shared["swarm.quest"] = { [KEY]: { ...waiting, canApprove: false } };
-    el = view.render(cx);
-    assert.match(textOf(el), /Council: plan awaiting approval/);
-    assert.equal(byId(el, "qp-approve"), null);
-    view.approve({ ...waiting, canApprove: false }, cx);
-    assert.equal(globalThis.__exec.length, 2, "approve() itself refuses without canApprove");
-    // The plan's sha goes along, so a plan proposed since is not approved unseen.
-    globalThis.__shared["swarm.quest"] = { [KEY]: { ...waiting, planSha: "ab12" } };
-    byId(view.render(cx), "qp-approve").handlers.click({}, cx);
-    await flush();
-    assert.deepEqual(globalThis.__exec.at(-1)[1], ["approve", "q1", "--sha", "ab12"]);
+    assert.equal(textOf({ __node: byId(view.render(cx), "qp-error") }), "No panel here");
+    // another agent's chat sees the state but never the button
+    for (const q of [STAGE("council", PLAN_WAITS, ["t9"]), { ...old, canApprove: false }]) {
+      const el = show(view, cx, q);
+      assert.match(textOf(el), /^Plan ready \| Auth refactor/);
+      assert.equal(byId(el, "qp-act"), null);
+    }
+  } finally { hooks.deregister(); }
+});
+
+test("the bar says which stage the quest is in, from the first agent to the report", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const three = { a: crew("idle"), b: crew("working"), c: crew("working") }, said = (stage, more) => textOf(show(view, cx, STAGE(stage, more))).replace(/ \| $/, "");
+    assert.equal(said("summons"), "Research | Auth refactor", "nobody is there yet");
+    assert.equal(said("archive", { members: { a: crew("working") } }), "Research | 1 agent reads the code");
+    assert.equal(said("archive", { members: { a: crew("idle") }, posts: [says(1, "a")] }), "Research | 1 of 1 agent is done");
+    assert.equal(said("archive", { members: three }), "Research | 3 agents read the code");
+    assert.equal(said("archive", { members: three, posts: [says(1, "a")] }), "Research | 1 of 3 agents is done");
+    assert.equal(said("archive", { members: { ...three, b: crew("idle") }, posts: [says(1, "a"), says(2, "b")] }), "Research | 2 of 3 agents are done");
+    const planNow = (asked, read) => ({ planNow: { version: { n: 1, asks: 1, asked, read }, designReady: null } });
+    assert.equal(said("council", planNow(["a", "b", "c", "d", "e"], ["a", "b", "c", "d"])), "Council | 4 of 5 have read the plan");
+    assert.equal(said("council", planNow([], [])), "Council | Auth refactor", "nobody was asked: never 0 of 0");
+    assert.equal(said("council", { planNow: { version: null, designReady: null } }), "Council | Auth refactor");
+    assert.equal(said("council"), "Council | Auth refactor");
+    assert.equal(said("council", { planNow: { version: null, designReady: { title: "The settings page", question: 7 } } }), "Design ready | The settings page | Look at design");
+    const idle = { live: { state: "live", status: "idle" } };
+    assert.equal(textOf(show(view, cx, LIST({ plan: { stage: "keep" }, bo: idle, posts: [says(9, "coordinator", "report")] }))), "Ready for review | 1 of 4 steps done | Read report | Complete quest");
+  } finally { hooks.deregister(); }
+});
+
+test("before the building the open bar lists the stages, with what is done, what is on, and what waits for you", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const open = (more, stage = "council") => {
+      view.openBy = { q1: true };
+      const el = show(view, cx, STAGE(stage, { members: { a: crew("idle"), b: crew("idle") }, posts: [says(1, "a"), says(2, "b")], ...more })), rows = [];
+      walk(el, (n) => { if (/^steps-row-/.test(n.id ?? "")) { const sign = []; walk({ __node: n }, (x) => { const l = x.calls.find((c) => c[0] === "accessibility_label"); if (l) sign.push(l[1]); }); rows.push([sign[0], ...textOf({ __node: n }).split(" | ").filter((x) => x !== "✓")]); } });
+      return rows;
+    };
+    const build = ["Not started", "Build", "You approve the plan first"], review = ["Not started", "Your review", "You look at the result"];
+    assert.deepEqual(open({ planNow: { version: { n: 1, asked: ["a", "b"], read: ["a"] } } }), [["Done", "Research", "2 agents read the code"], ["At work", "Council", "1 of 2 have read the plan"], build, review]);
+    assert.deepEqual(open({ posts: [says(1, "a")] }, "archive"), [["At work", "Research", "1 of 2 agents is done"], ["Not started", "Council"], build, review]);
+    assert.deepEqual(open(PLAN_WAITS), [["Done", "Research", "2 agents read the code"], ["Waits for you", "Council", "The plan waits for your approval"], build, review]);
+    assert.deepEqual(open({ plan: { smallJob: true } }, "archive").map((r) => r[1]), ["Research", "Plan", "Build", "Your review"], "a small job has no Council");
+    assert.deepEqual(open({ plan: { recipe: "question" } }, "archive").map((r) => r[1]), ["Research", "Your review"], "a question builds nothing");
+  } finally { hooks.deregister(); }
+});
+
+test("an agent that asks you something comes before the plan, and a pause does not hide that the plan is ready", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__terminals = [{ address: "t1", cwd: "/repo" }, { address: "t9" }];
+    const asks = { critic: crew("blocked", { dialog: { title: "May I read the old pages?" } }) };
+    assert.match(textOf(show(view, cx, STAGE("council", { ...PLAN_WAITS, members: asks }))), /^critic asks you \| May I read the old pages\?, and 1 more \| Answer/);
+    assert.match(textOf(show(view, cx, STAGE("archive", { members: asks }))), /^critic asks you \| May I read the old pages\? \| Answer/);
+    const hallView = { sideQuests: [], paused: { by: "you", finishing: [] } };
+    assert.match(textOf(show(view, cx, STAGE("archive", { hallView, members: { a: crew("idle") } }))), /^Paused \| You paused it \| Resume/);
+    assert.match(textOf(show(view, cx, STAGE("council", { ...PLAN_WAITS, hallView }))), /^Plan ready \| Auth refactor \| Read plan/);
+    view.openBy = { q1: true };
+    assert.match(textOf(byId(view.render(cx), "steps-paused") && { __node: byId(view.render(cx), "steps-paused") }), /Paused\. You paused it \| Resume/);
+  } finally { hooks.deregister(); }
+});
+
+test("in a narrow chat the finished bar keeps both its buttons whole: they go below the words", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const keep = LIST({ plan: { stage: "keep" }, bo: { live: { state: "live", status: "idle" } } });
+    const seen = (width) => at(width, () => {
+      const el = show(view, cx, keep), row = byId(el, "qp-row"), below = byId(el, "qp-below"), inside = (n, id) => Boolean(n && byId({ __node: n }, id));
+      return [inside(row, "qp-act"), inside(row, "qp-complete"), inside(below, "qp-act"), inside(below, "qp-complete")];
+    });
+    assert.deepEqual(await seen(700), [true, true, false, false]);
+    assert.deepEqual(await seen(320), [false, false, true, true]);
+    // The older bars and the question are no wider than the chat either, and only their words give way.
+    await at(320, () => {
+      const max = (el) => byId(el, "quest-pill").calls.filter((c) => c[0] === "max_w").at(-1)[1];
+      assert.equal(max(show(view, cx, quest(["done", "done"]))), 304);
+      click(view, cx, "qp-complete");
+      const el = view.render(cx);
+      assert.equal(max(el), 304);
+      assert.match(textOf(el), /^Close all\? \| Complete quest \| Not yet$/);
+    });
   } finally { hooks.deregister(); }
 });
 
@@ -338,11 +421,11 @@ test("Keep stage: the head says the quest waits for review, ongoing or complete"
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "done"]), planDone: false, complete: false, reviewPending: true, keep: true } };
     let el = view.render(cx);
-    assert.match(textOf(el), /Waiting for your review \| Auth refactor \| 2\/2/);
+    assert.match(textOf(el), /Ready for review \| Auth refactor \| 2\/2/);
     assert.doesNotMatch(textOf(el), /Ongoing quest|Waiting for reviewer/);
     globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "done"]), keep: true } };
     el = view.render(cx);
-    assert.match(textOf(el), /Waiting for your review \| 2\/2 steps/);
+    assert.match(textOf(el), /Ready for review \| 2\/2 steps/);
     assert.ok(byId(el, "qp-complete"), "the coordinator can still complete the quest");
   } finally { hooks.deregister(); }
 });
@@ -467,9 +550,9 @@ test("a task cut off after the answer leaves no button busy and no \"Quest compl
     const errors = view.errorBy;
     view.errorBy = new Proxy(errors, { set(o, k, v) { during = view.busyBy[k]; o[k] = v; return true; } });
     globalThis.__reply = { code: 1, stdout: "", stderr: "no" };
-    view.approve({ ...quest(["done"]), swarmId: "q2", awaitingApproval: true, canApprove: true }, cx);
+    view.resume({ ...quest(["done"]), swarmId: "q2", list: { groups: [] } }, { kind: "resume", by: "you" }, cx);
     await flush();
-    assert.equal(during, false, "approve too");
+    assert.equal(during, false, "resume too");
   } finally { hooks.deregister(); }
 });
 
@@ -490,7 +573,7 @@ test("the step bar stays inside the pill at any number of steps", async () => {
   const { view, cx, hooks } = await setup();
   try {
     const at = (q) => { globalThis.__shared["swarm.quest"] = { [KEY]: q }; return view.render(cx); };
-    const cases = [["Ongoing quest", 80, {}], ["with Waiting for reviewer", 80, { reviewPending: true }], ["Waiting for your review", 142, { keep: true }]];
+    const cases = [["Ongoing quest", 80, {}], ["with Waiting for reviewer", 80, { reviewPending: true }], ["Ready for review", 104, { keep: true }]];
     for (const [name, label, extra] of cases) {
       for (let n = 1; n <= 60; n++) {
         const el = at({ ...steps(n), ...extra }), { width, parts } = barOf(el);
@@ -746,11 +829,11 @@ test("step list: the bar says what is worked on and how many steps are done, and
 test("step list: before the approval, with the report in, and with an older Quest panel the pill looks as it did", async () => {
   const { view, cx, hooks } = await setup();
   try {
-    assert.match(textOf(show(view, cx, LIST({ plan: { stage: "council", council: { state: "awaiting_approval" } } }))), /^Council: plan awaiting approval/);
+    assert.match(textOf(show(view, cx, LIST({ plan: { stage: "council", council: { state: "awaiting_approval" } } }))), /^Plan ready \| Auth refactor \| Read plan/);
     // The finished bar keeps its button, with the list's count.
     const idle = { live: { state: "live", status: "idle" } }, keep = LIST({ plan: { stage: "keep" }, bo: idle });
-    assert.match(textOf(show(view, cx, keep)), /^– \| Waiting for your review \| 1\/4 steps done · Auth refactor \| Complete quest$/);
-    assert.match(textOf(show(view, cx, { ...keep, list: { ...keep.list, done: 3 } })), /3\/4 steps done/, "one number everywhere");
+    assert.match(textOf(show(view, cx, keep)), /^Ready for review \| 1 of 4 steps done \| Read report \| Complete quest$/);
+    assert.match(textOf(show(view, cx, { ...keep, doneCount: 3 })), /1 of 4 steps done/, "one number everywhere: the list's");
     const old = LIST();
     delete old.list; delete old.bar;
     assert.match(textOf(show(view, cx, old)), /^Ongoing quest/);
@@ -1013,7 +1096,7 @@ test("the finished bar has no number when the steps cannot be read, and an older
     const idle = { live: { state: "live", status: "idle" } };
     for (const over of [{ record: null }, { record: null, recordRead: false }]) {
       const text = textOf(show(view, cx, LIST({ plan: { stage: "keep" }, bo: idle, ...over })));
-      assert.equal(text, "– | Waiting for your review | Auth refactor | Complete quest");
+      assert.equal(text, "Ready for review | Auth refactor | Read report | Complete quest");
     }
     const old = LIST({ record: null, plan: { stage: undefined, rules: undefined, sideQuests: undefined }, bo: idle, tasks: () => [{ id: "2", name: "One" }], posts: [{ seq: 2, ts: 2, from: "bo", to: [], kind: "done", text: "It is in." }] });
     assert.match(textOf(show(view, cx, old)), /Plan (complete|ended).*Complete quest$/);

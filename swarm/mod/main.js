@@ -31,6 +31,7 @@ import {
 const log = devlog("swarm");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 const POLL_MS = 1800;
+const NOTE_MS = 30_000; // how long "Read plan" in the bar may wait for a panel that is still opening
 const WRAP_HIDDEN = "swarm.wrapUpHidden"; // swarm id -> what a Hide of the "Everyone is done" card saw
 // Board changes arrive through a folder watch; the poll only refreshes when nothing has for this long.
 const STALE_MS = 5000;
@@ -693,6 +694,8 @@ export default class SwarmStudio extends View {
         this.pinSwarm(want.swarmId);
         this.filter = "all";
         this.focusedMember = null;
+        // "Read plan" in the bar under the chat. An older press has been obeyed, or its panel never came.
+        if (want.view === "plan" && Date.now() - want.at < NOTE_MS) this.openWaiting(cx, want.swarmId);
       }
       this._lastFocusAt = want.at;
       this.refresh(cx);
@@ -1123,8 +1126,7 @@ export default class SwarmStudio extends View {
   }
 
   /** Studio, Plan or Tabs shown or put away; the chat has all the space then. */
-  showStage(on, cx) {
-    const id = this.snapshot?.selected?.swarmId;
+  showStage(on, cx, id = this.snapshot?.selected?.swarmId) {
     if (id && stageHidden(this.chatBoxes, id) === on) {
       this.chatBoxes = hideStage(this.chatBoxes, id, !on);
       this.saveChatBoxes();
@@ -1460,11 +1462,11 @@ export default class SwarmStudio extends View {
   }
 
   /** Opens what waits on the Plan tab. */
-  openWaiting(cx) {
+  openWaiting(cx, id) {
     this.viewMode = "plan";
     this.designSel = null;
     this.planNote = false;
-    this.showStage(true, cx);
+    this.showStage(true, cx, id);
   }
 
   /** A pill-shaped button that Tab reaches. `rests`: it is there, and a press does nothing yet. */
@@ -2371,6 +2373,9 @@ export default class SwarmStudio extends View {
 
   render(cx) {
     this.syncContext(cx);
+    // A press in the bar under the chat: at once, not at the next tick. Not here, a draw changes nothing.
+    const want = shared("swarm.focus");
+    if (want?.swarmId && want.at !== this._lastFocusAt && !checking()) this.noteTask ??= cx.timer.after(0, (cx) => { this.noteTask = null; this.tick(cx); });
     this.drawWait = waitAfter(this.stillKey === null, this.drawWait);
     this.stillKey = null;
     this.nextKey = "";

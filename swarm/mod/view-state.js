@@ -982,6 +982,38 @@ export function waitWords(w, at) {
   return line("ready", ready, how, go());
 }
 
+/** Who only reads before the building, in words: how many are finished with it. */
+function readersIn(selected, workerNodes) {
+  const posts = [...(selected.earlierPosts ?? []), ...(selected.posts ?? [])], members = selected.members ?? {}, all = workerNodes.filter((w) => !w.isCoordinator && members[w.name] && !isGone(members[w.name]));
+  const done = all.filter((w) => !atWork(members[w.name]) && posts.some((p) => p?.from === w.name && (p.kind === "done" || p.kind === "review"))).length, n = all.length;
+  return { n, text: !n ? null : !done ? `${n} ${n === 1 ? "agent reads" : "agents read"} the code` : `${done} of ${n} ${n === 1 ? "agent" : "agents"} ${done === 1 ? "is" : "are"} done` };
+}
+
+/**
+ * The step list as the pill shows it before the building and with the report in: the bar names the stage or what waits for
+ * the person, and before the building the rows are the stages, for no step has begun. An agent that asks comes first, and a
+ * pause gives way to what waits. `mine`: the chat is the coordinator's, so it gets the button that opens the Quest panel.
+ */
+function stageList(selected, workerNodes, list, mine) {
+  const plan = selected.plan ?? {}, title = plan.title || selected.swarmId, { stage, awaiting } = gateOf(plan), before = beforeApprovalStage(plan), waits = awaiting ? "plan" : waitsFor(selected);
+  const readers = readersIn(selected, workerNodes), version = selected.planNow?.version, asked = version?.asked ?? [], read = asked.filter((n) => version.read?.includes(n)).length;
+  const reading = asked.length ? `${read} of ${asked.length} have read the plan` : null, early = stage !== "council";
+  const rows = list.groups.flatMap((g) => g.rows), failed = rows.filter((r) => /^A check found faults/.test(r.who)).length, stopped = rows.filter((r) => r.mark === "stop").length;
+  const ended = list.total ? [`${list.done} of ${list.total} steps done`, failed && `${failed} check${failed === 1 ? "" : "s"} failed`, stopped && `${stopped} stopped`].filter(Boolean).join(", ") : title;
+  const own = waits ? { kind: "ask", word: { plan: "Plan ready", design: "Design ready", report: "Ready for review" }[waits], text: { plan: title, design: selected.planNow?.designReady?.title, report: ended }[waits], ...(mine ? { action: { kind: "read", what: waits } } : {}) }
+    : { kind: "work", word: early ? "Research" : "Council", text: (early ? readers.text : reading) ?? title };
+  const asks = list.bar.kind === "ask", paused = list.bar.kind === "pause";
+  const bar = asks ? { ...list.bar, more: list.bar.more + (waits ? 1 : 0) } : paused && !waits ? list.bar : own;
+  const aside = paused && waits ? { pause: { text: list.bar.text, action: list.bar.action } } : {};
+  if (!before) return { ...list, bar, ...aside };
+  const row = (name, mark, who = "", why = "") => ({ no: "", name, mark, who, why, at: null, lanes: null }), done = readers.n ? `${readers.n} ${readers.n === 1 ? "agent" : "agents"} read the code` : "";
+  const ready = { plan: "The plan waits for your approval", design: "A design waits for your approval" }[waits];
+  const stages = [early ? row("Research", "now", readers.text ?? "") : row("Research", "done", "", done),
+    ...(plan.recipe === "question" ? [] : [early ? row(plan.smallJob ? "Plan" : "Council", "todo") : row(plan.smallJob ? "Plan" : "Council", waits ? "ask" : "now", ready ?? reading ?? ""), row("Build", "todo", "", "You approve the plan first")]),
+    row("Your review", "todo", "", "You look at the result")];
+  return { is: "ok", done: null, total: null, head: bar.word, waiting: list.waiting, calm: list.is === "ok" ? list.calm : "", bar, groups: [{ id: "", name: "", single: false, open: true, right: "", rows: stages }], ...(list.pause ? { pause: list.pause } : aside) };
+}
+
 /**
  * What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps.
  * `planDone`: every step finished by a done post, VERIFIED, a merged proof or an explicit status (no via:"review").
@@ -992,6 +1024,7 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   const progress = deriveProgress(selected, workerNodes);
   const { steps, doneCount, totalCount, extra } = progress;
   const coordTerm = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
+  const mine = Boolean(coordTerm) && chatTerminals.includes(coordTerm), list = stepList(selected, workerNodes);
   // A plan waiting for the person shows in the pill even before it has steps.
   if (gateOf(selected.plan).awaiting) {
     return {
@@ -1000,18 +1033,18 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
       steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status })),
       doneCount, totalCount, planDone: false, reviewPending: false, complete: false,
       awaitingApproval: true,
-      planSha: selected.plan.council.planSha ?? null, // what Approve in the pill approves
-      canApprove: Boolean(coordTerm) && chatTerminals.includes(coordTerm),
+      planSha: selected.plan.council.planSha ?? null, // for a pill from before, which still approves: this pill only opens the plan
+      canApprove: mine,
+      list: stageList(selected, workerNodes, list, mine), bar: true,
     };
   }
-  const list = stepList(selected, workerNodes);
-  if (!totalCount && !list.groups.length) return null;
+  const early = beforeApprovalStage(selected.plan) && !questEnded(selected.members), waits = waitsFor(selected);
+  if (!totalCount && !list.groups.length && !early) return null;
   const allShownDone = steps.every((s) => s.status === "done" || s.status === "stopped");
   const viaReview = steps.some((s) => s.via === "review");
   // At the Keep the coordinator has handed in the report, so a step a reviewer finished counts as done.
   const atKeep = gateOf(selected.plan).stage === "keep";
   const planDone = planOver(selected, progress);
-  const coordTerminal = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
   return {
     swarmId: selected.swarmId,
     title: selected.plan?.title || selected.swarmId,
@@ -1020,13 +1053,13 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     totalCount,
     planDone,
     reviewPending: allShownDone && viaReview && !atKeep,
-    complete: offersEnd(selected, progress) && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
+    complete: offersEnd(selected, progress) && mine,
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
     ...(selected.planSteps?.length ? { fromPlan: true } : {}),
-    list,
-    // Whether the pill draws its bar from the list: a quest at work. Before, after and at its end it says what it always said.
-    ...(!atKeep && !beforeApprovalStage(selected.plan) && !questEnded(selected.members) && !(planDone && typeof selected.plan?.stage !== "string") ? { bar: true } : {}),
+    list: early || waits === "report" ? stageList(selected, workerNodes, list, mine) : list,
+    // Whether the pill draws its bar from the list. Only an older quest at its end, and one whose agents are all gone, says what it always said.
+    ...(early || waits === "report" || (!atKeep && !beforeApprovalStage(selected.plan) && !questEnded(selected.members) && !(planDone && typeof selected.plan?.stage !== "string")) ? { bar: true } : {}),
   };
 }
 

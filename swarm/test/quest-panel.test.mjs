@@ -821,3 +821,46 @@ test("without the list's word for it the tab says what it said before", async ()
   assert.equal(await words({ lists: { files: [] } }), "waits for The garden", "the list isn't sure");
   assert.equal((await tabOf(opened({ record: null }), "bad")).words, "waits for The garden", "and the lists can't be read");
 });
+
+/** What the bar under the chat leaves when its "Read plan" is pressed. */
+const readNote = (more = {}) => { globalThis.__shared["swarm.focus"] = { swarmId: "q1", terminal: "t1", view: "plan", at: clock, ...more }; };
+
+test("Read plan in the bar opens what waits on the Plan tab, at once, also when that side was hidden or another document open", async () => {
+  const view = await open(waiting(), { text: "# Plan", view: "studio" });
+  await press(view, "stage-fold");
+  view.designSel = "#plan";
+  assert.equal(byId(view.render(cx), "stage"), null, "hidden");
+  readNote();
+  view.render(cx);
+  await pass(50);
+  const tree = view.render(cx);
+  assert.deepEqual([view.viewMode, view.designSel, Boolean(byId(tree, "stage")), Boolean(byId(tree, "approve-run"))], ["plan", null, true, true]);
+  // Obeyed once: the person may go on to another tab.
+  view.viewMode = "tabs";
+  view.render(cx);
+  await pass(50);
+  view.tick(cx);
+  assert.equal(view.viewMode, "tabs");
+});
+
+test("a note from another chat, an old one, or one that names no tab leaves the tab as it is", async () => {
+  for (const more of [{ terminal: "t9" }, { terminal: null }, { at: clock - 31_000 }, { view: undefined }, { view: "tabs" }]) {
+    const view = await open(waiting(), { text: "# Plan", view: "studio" });
+    readNote(more);
+    view.render(cx);
+    await pass(50);
+    view.tick(cx);
+    assert.equal(view.viewMode, "studio", JSON.stringify(more));
+  }
+});
+
+test("a poll in one chat leaves the bars of other chats' live quests alone, and drops those of ended ones", async () => {
+  const view = await open(quest(), {});
+  const bar = (swarmId) => ({ swarmId, title: swarmId, steps: [] });
+  globalThis.__shared["swarm.quest"] = { "t5|/b": bar("q2"), "t6|/c": bar("gone") };
+  await poll(view, { ...quest(), swarms: [{ swarmId: "q1", title: "Dark mode" }, { swarmId: "q2", title: "Other" }] });
+  const now = globalThis.__shared["swarm.quest"];
+  assert.deepEqual(now["t5|/b"], bar("q2"));
+  assert.equal(now["t6|/c"], undefined);
+  assert.equal(Object.values(now).filter((q) => q.swarmId === "q1").length, 1);
+});

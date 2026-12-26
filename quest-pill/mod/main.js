@@ -7,8 +7,11 @@ import { bestOf, countWords, drawSteps, firstOf, goButton, quietButton, stepsBar
 
 const COMPLETED_MS = 4000;
 const ASK_MS = 6000; // how long "Close all agents?" waits for an answer
-const REVIEW = "Waiting for your review"; // the Keep stage: the work is in, the person reviews it
+const REVIEW = "Ready for review"; // the Keep stage: the work is in, the person reviews it
 const NOT_CLOSED = "swarm.notclosed"; // the Quest panel's card for a quest whose records could not be copied
+
+/** What waits for the person is read in the Quest panel, and decided there. */
+const READ = { plan: ["Read plan", "Read the plan in the Quest panel"], design: ["Look at design", "Look at the design in the Quest panel"], report: ["Read report", "Read the report in the Quest panel"] };
 
 /** Same formula as swarm/mod/main.js context(): the chat in focus is every agent terminal in the focused tab. */
 export function chatKey() {
@@ -40,7 +43,7 @@ const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const NOT_YET_W = 122; // "Not yet" lies where "Complete quest" was, and is at least as wide
 const KIT = { div, h_flex, v_flex, svg, Button, Scrollbar };
-const ONE_BAR_W = 72, NO_BAR_W = 360, NARROW = 400, SIDE = 8, ACT_W = 80; // the step list's bar with many steps, the width under which the pill has none, the one under which Resume has a short button, the room at the sides, and Answer with its gaps
+const ONE_BAR_W = 72, NO_BAR_W = 360, NARROW = 400, SIDE = 8, ACT_W = 80; // the step list's bar with many steps, the width under which the pill has none, the one under which Resume has a short button, the room at the sides, and the least for a button with its gaps
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 // The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
@@ -198,29 +201,6 @@ export default class QuestPill extends View {
     });
   }
 
-  /** Approval is CLI only (`herdr-swarm approve`, with the sha of the plan that waits), never `call`. Same busy/error bookkeeping as complete(). */
-  approve(q, cx) {
-    const id = q.swarmId;
-    if (this.busyBy[id] || !q.awaitingApproval || !q.canApprove) return;
-    this.busyBy[id] = true;
-    delete this.errorBy[id];
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const res = await exec(`${appHome()}/bin/herdr-swarm`, ["approve", id, ...(q.planSha ? ["--sha", q.planSha] : [])], { timeout: 30000 });
-        this.busyBy[id] = false;
-        let parsed = null;
-        try { parsed = JSON.parse(res.stdout); } catch {}
-        if (res.code !== 0 || parsed?.ok === false) this.errorBy[id] = errorLine(res);
-      } catch (e) {
-        this.errorBy[id] = firstLine(e?.message || e);
-      } finally {
-        this.busyBy[id] = false;
-        cx.notify();
-      }
-    });
-  }
-
   /** Resume in the bar or the list: the command the Quest panel runs, with the pause that was on the screen. */
   resume(q, action, cx) {
     const id = q.swarmId;
@@ -248,10 +228,12 @@ export default class QuestPill extends View {
     });
   }
 
-  /** Answer in the bar: the chat of the agent that asks, or the Quest panel for a question of the quest. */
+  /** Answer in the bar: the chat of the agent that asks, or the Quest panel for what the quest asks or has ready. */
   answer(q, action, cx) {
-    if (action.kind === "question") {
+    if (action.kind === "question" || action.kind === "read") {
       const id = q.swarmId, [terminal] = chatKey().split(/[,|]/);
+      delete this.errorBy[id];
+      if (action.kind === "read") setShared("swarm.focus", { swarmId: id, terminal: terminal || null, view: "plan", at: Date.now() });
       exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", ...(terminal ? ["--terminal", terminal] : ["--active"])], { timeout: 8000 })
         .then((res) => { if (res?.code) throw new Error(errorLine(res)); })
         .catch((e) => { this.errorBy[id] = firstLine(e?.message || e); cx.notify(); });
@@ -299,30 +281,43 @@ export default class QuestPill extends View {
       const busy = this.busyBy[q.swarmId], says = `Resume ${a.name ?? "the quest"}`;
       return { label: busy === (a.quest ?? "all") ? "Resuming…" : a.many ? says : "Resume", says, off: Boolean(busy), press: (cx) => this.resume(q, a, cx) };
     }
+    if (a.kind === "read") return { label: READ[a.what][0], says: READ[a.what][1], off: false, press: (cx) => this.answer(q, a, cx) };
     if (a.kind === "chat" && (chatKey().split("|")[0].split(",").includes(a.terminal) || !(terminals() ?? []).some((t) => t.address === a.terminal))) return null;
     return { label: "Answer", says: a.kind === "chat" ? `Answer ${a.name} in its chat` : "Answer the question in the Quest panel", off: false, press: (cx) => this.answer(q, a, cx) };
   }
 
-  /** A quest at work: the bar and, open, the step list. Both are drawn from the Quest panel's list (step-list.js). */
+  /** How wide the pill may be in this chat, and how high the window is, in points. */
+  room() {
+    try {
+      const v = globalThis.window.viewport_size(), zoom = settings()?.zoom || 1;
+      return [Math.max(200, Math.min(MAX_W, Math.floor(chatWidth(layout(), v.width / zoom)) - 2 * SIDE)), v.height / zoom];
+    } catch { return [MAX_W, 800]; }
+  }
+
+  /** The quest: the bar and, open, the step list. Both are drawn from the Quest panel's list (step-list.js). */
   stepList(t, q, err) {
     const list = this.listNow(q), id = q.swarmId, bg = t.popover, { bar } = list, act = this.action(q, bar.action), open = Boolean(this.openBy[id]);
     const loud = bar.kind === "ask" || bar.kind === "pause", quiet = bestOf(bg, 4.5, [t.muted, t.foreground]);
-    const zoom = (() => { try { return settings()?.zoom || 1; } catch { return 1; } })();
-    const [width, height] = (() => { try { const v = globalThis.window.viewport_size(); return [Math.max(200, Math.min(MAX_W, Math.floor(chatWidth(layout(), v.width / zoom)) - 2 * SIDE)), v.height / zoom]; } catch { return [MAX_W, 800]; } })();
+    const [width, height] = this.room();
+    // With the report in: Complete quest too, and in a narrow chat both buttons go below the words, whole.
+    const ends = q.planDone && q.complete, two = ends && Boolean(act), below = ends && width < NARROW, off = Boolean(this.busyBy[id] || this.blockedBy[id]);
+    const buttons = [...(act ? [goButton(KIT, t, "qp-act", !act.off && width < NARROW && bar.kind === "pause" && bar.action?.quest ? "Resume" : act.label, act.says, act.off, act.press)] : []),
+      ...(ends ? [goButton(KIT, t, "qp-complete", this.busyBy[id] ? "Completing…" : "Complete quest", "Complete quest", off, (cx) => this.askFirst(q, cx))] : [])];
+    const actW = below ? 0 : (act ? Math.max(ACT_W, act.label.length * 6.6 + 34) : 0) + (ends ? 128 : 0);
     const short = width < NARROW && bar.kind === "pause" && Boolean(bar.action?.quest); // no room for a long button beside the words
     const words = !short ? bar.text : bar.action.many && !bar.text.startsWith("You paused ") ? `${firstOf(list.groups.filter((g) => g.paused))}. ${bar.text}` : bar.text.replace("You paused ", "");
     const text = `${words}${bar.more ? `, and ${bar.more} more` : ""}`, counts = loud ? "" : countWords(list), short_ = counts.split(",")[0];
     // What is to check again gives way first. The widths are estimates a little above Geist's: the gaps, the dot, the chevron and the step bar, then the words.
-    const room = width - 105 - (width >= NO_BAR_W ? ONE_BAR_W + 9 : 0) - (act ? ACT_W : 0) - bar.word.length * 6.9 - text.length * 6.1;
+    const room = width - 105 - (width >= NO_BAR_W ? ONE_BAR_W + 9 : 0) - actW - bar.word.length * 6.9 - text.length * 6.1;
     const count = !open && counts.length * 6.1 <= room ? counts : short_;
     // Counted from the room there is: closed, the bar is only as wide as its words, and a share of that would cut them.
-    const wordMost = Math.floor((width - 16 - (act ? ACT_W : 0)) * 0.62); // 16: the padding
+    const wordMost = Math.floor((width - 16 - actW) * 0.62); // 16: the padding
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
     const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, counts, open ? "open" : "closed"].filter(Boolean).join(", "))
       .flex().items_center().justify_center().w(22).h(22).rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
       .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(14).flex_none().text_color(quiet));
-    const head = h_flex().id("qp-row").w_full().h(ROW_H).items_center().pr(act ? EDGE_PAD : 0).gap(4)
+    const head = h_flex().id("qp-row").w_full().h(ROW_H).items_center().pr(actW ? EDGE_PAD : 0).gap(4)
       .child(h_flex().id("quest-pill").flex_1().min_w(0).h(ROW_H).pl(11).pr(5).gap(9).items_center().cursor_pointer().on_click((_e, cx) => toggle(cx))
         .child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(dot))
         .child(div().flex_none().max_w(wordMost).truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
@@ -330,10 +325,11 @@ export default class QuestPill extends View {
         .children(count && width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
         .child(quietButton(KIT, "qp-toggle", chevron, toggle).flex_none()))
-      .children(act ? [goButton(KIT, t, "qp-act", short && !act.off ? "Resume" : act.label, act.says, act.off, act.press)] : []);
+      .children(below ? [] : buttons);
     // Closed it is as wide as its words, so it covers no more of what is under it than it has to.
     return v_flex().id("qp-list").when(open, (e) => e.w(width)).when(!open, (e) => e.max_w(width))
       .child(head)
+      .children(below ? [h_flex().id("qp-below").w_full().justify_end().px(EDGE_PAD).pt(5).gap(6).children(buttons)] : [])
       .children(open ? [div().id("qp-open").w_full().mt(5).border_t(1).border_color(t.border).on_scroll_wheel((_e, cx) => cx.stop_propagation())
         .child(drawSteps(KIT, { t, icons: "mods/quest-pill", list, title: q.title, now: Date.now(), maxH: Math.max(160, Math.min(680, height - 150)), folds: (this.foldsBy[id] ??= {}), redraw: (cx) => cx.notify(), actionOf: (a) => this.action(q, a) }))] : [])
       .children(err ? [div().px(11).pt(6).child(err)] : []);
@@ -343,20 +339,21 @@ export default class QuestPill extends View {
   // Measured on the live frame: about 5 px above and below and none at the sides. The row pads 5 px on the right so
   // the Complete button has an even 5 px (6 with the border) gap on three sides, and 10 px on the left for the text.
   shell(pr = EDGE_PAD) {
-    return h_flex().h(ROW_H).pl(EDGE_PAD).pr(pr).gap(10).items_center().max_w(MAX_W);
+    return h_flex().h(ROW_H).pl(EDGE_PAD).pr(pr).gap(10).items_center().max_w(this.room()[0]);
   }
 
   /** "Close all agents?" in the row's place. The pointer leaving is heard by the row, which stays, not by a button. */
   question(t, q) {
+    const narrow = this.room()[0] < NARROW;
     return this.shell().id("quest-pill").on_hover((over, cx) => { if (!over) this.notYet(cx); })
-      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Close all agents?"))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(q.title))
+      .child(div().when(narrow, (e) => e.flex_1()).flex_none().text_size(12).font_semibold().text_color(t.foreground).child(narrow ? "Close all?" : "Close all agents?"))
+      .children(narrow ? [] : [div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(q.title)])
       .child(h_flex().id("qp-complete-yes").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
         .bg(t.solid).text_size(12).font_semibold().text_color(t.solid_foreground)
         // The row is centred and changes width, so this can come under the pointer: a double click is no answer.
         .on_click((e, cx) => { if (e.click_count > 1) return; this.endAsk(); this.complete(q, cx); })
         .child("Complete quest"))
-      .child(h_flex().id("qp-not-yet").h(BUTTON_H).min_w(NOT_YET_W).px(14).rounded(BUTTON_R).items_center().justify_center().flex_none()
+      .child(h_flex().id("qp-not-yet").h(BUTTON_H).min_w(narrow ? 0 : NOT_YET_W).px(14).rounded(BUTTON_R).items_center().justify_center().flex_none()
         .hover((s) => s.bg(t.hover)).text_size(12).text_color(t.foreground)
         .on_click((_e, cx) => this.notYet(cx))
         .child("Not yet"));
@@ -373,25 +370,15 @@ export default class QuestPill extends View {
     }
     if (!q) return div();
     const id = q.swarmId;
+    const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
+    // From a Quest panel from before: a plan that waits, without a list.
+    if (q.awaitingApproval && !q.list) {
+      return this.stepList(t, { ...q, list: { is: "ok", done: null, total: null, head: "", waiting: 0, calm: "", groups: [], bar: { kind: "ask", word: "Plan ready", text: q.title, ...(q.canApprove ? { action: { kind: "read", what: "plan" } } : {}) } } }, err);
+    }
     // One number everywhere: the step list's, when the Quest panel sends it.
     const { done: doneCount, total } = q.list?.total ? q.list : { done: q.doneCount, total: q.totalCount };
     const unread = Boolean(q.list) && q.list.is !== "ok"; // no number from steps that cannot be read
     const title = div().min_w(56).max_w(240).truncate().text_size(11.5).text_color(t.muted).child(q.title);
-    const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
-
-    if (q.awaitingApproval) {
-      const off = this.busyBy[id];
-      const pill = this.shell().id("quest-pill").child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.blocked))
-        .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Council: plan awaiting approval"))
-        .child(title);
-      if (q.canApprove) {
-        pill.child(h_flex().id("qp-approve").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
-          .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
-          .when(!off, (b) => b.on_click((_e, cx) => this.approve(q, cx)))
-          .child(off ? "Approving…" : "Approve plan"));
-      }
-      return err ? v_flex().gap(6).child(pill).child(err) : pill;
-    }
 
     if (this.ask) return err ? v_flex().gap(6).child(this.question(t, q)).child(err) : this.question(t, q);
 
@@ -403,8 +390,8 @@ export default class QuestPill extends View {
       const failed = q.steps.filter((s) => s.failed && s.status !== "stopped").length;
       const count = [`${doneCount}/${total} steps done`, ...(failed ? [`${failed} check${failed === 1 ? "" : "s"} failed`] : []), ...(stopped ? [`${stopped} stopped`] : [])];
       const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(all ? t.done : t.muted).child(all ? "✓" : "–"))
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : all ? "Plan complete" : "Plan ended"))
-        .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted)
+        .child(div().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : all ? "Plan complete" : "Plan ended"))
+        .child(div().min_w(0).max_w(260).flex_shrink(1000).truncate().text_size(11.5).text_color(t.muted)
           .child(unread ? q.title : `${all ? `${total}/${total} steps` : count.join(", ")} · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
