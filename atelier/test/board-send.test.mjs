@@ -411,3 +411,41 @@ test("the whole way, and back to a page that is hidden by then", { skip: noWindo
   assert.equal(yes.hidden, true, "in a page that is hidden");
   assert.deepEqual(view.errors, []);
 });
+
+test("canvas.json can say which board plays when the canvas opens, and only a board that is there counts", async (t) => {
+  const s = await serve(t, { boards: { [M]: { x: 0, y: 0 }, [O]: { x: 450, y: 0 } } });
+  const file = path.join(s.dir, "canvas.json"), was = JSON.parse(fs.readFileSync(file, "utf8"));
+  const read = async (more) => { fs.writeFileSync(file, JSON.stringify({ ...was, ...more })); const r = await fetch(`${s.d.ui}/__atelier/canvas?canvas=${s.id}`, { headers: { authorization: `Bearer ${s.d.token}`, connection: "close" } }); return { status: r.status, play: (await r.json()).play }; };
+  assert.deepEqual(await read({ launch: { view: "canvas", play: O } }), { status: 200, play: O });
+  for (const launch of [undefined, null, "x", { view: "canvas" }, { play: "Gone.dc.html" }, { play: 5 }, { play: [O] }, { play: "toString" }]) assert.deepEqual(await read({ launch }), { status: 200, play: null }, JSON.stringify(launch));
+  fs.rmSync(path.join(s.dir, O));
+  assert.deepEqual(await read({ launch: { play: O } }), { status: 200, play: null }, "its file is gone");
+  await read({ launch: { view: "canvas", play: M } });
+  assert.equal((await s.post("/__agent/board", { canvas: s.id, op: "move", file: M, x: 9, y: 9 })).status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).launch, { view: "canvas", play: M }, "a change of the canvas keeps it");
+});
+
+test("the board that canvas.json names plays at each load of the page, on its own page, and never by itself after that", { skip: noChrome, timeout: 120000 }, async (t) => {
+  const x = await shell(t, { json: { launch: { view: "canvas", play: FAR } } }), { v, s, plays } = x;
+  const page = () => v.ev(`document.querySelector("#pages .page-cur").textContent`);
+  await until(async () => (await plays()) === FAR, "it plays");
+  assert.equal(await page(), "Two");
+  assert.equal((await x.give(FAR)).type, "quest-send", "it can send");
+  await x.design();
+  const file = path.join(s.dir, "canvas.json"), now = JSON.parse(fs.readFileSync(file, "utf8"));
+  now.boards[FAR].x = 40;
+  fs.writeFileSync(file, JSON.stringify(now));
+  await until(() => v.ev(`document.querySelector('.board[data-file="${FAR}"]').style.left === "40px"`), "the canvas is read again");
+  assert.equal(await plays(), null, "a changed canvas starts nothing");
+  await v.p("Page.reload");
+  await until(() => v.ev(`!!window.__atelierInit && __atelierInit(${JSON.stringify(s.d.token)})`), "the shell loads again");
+  await until(async () => (await plays()) === FAR, "it plays again");
+  assert.deepEqual(await v.ev("__errs"), []);
+});
+
+test("the board in the address wins over the one canvas.json names", { skip: noChrome, timeout: 120000 }, async (t) => {
+  const x = await shell(t, { json: { launch: { play: FAR } }, hash: `&board=${encodeURIComponent(O)}` });
+  await later(300);
+  assert.equal(await x.plays(), null);
+  assert.equal(await x.v.ev(`document.querySelector("#pages .page-cur").textContent`), "One");
+});

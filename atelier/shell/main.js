@@ -912,10 +912,11 @@ async function main() {
   tweaks.chosen(settings.tweaksOpen);
   await scope.restore(); // before the first view-state write, which would drop it
   boards.setBoards(summary.boards);
-  const focus = api.params.board && boards.get(api.params.board);
+  const focus = boards.get(api.params.board || summary.play); // the board in the address wins
   showPage(focus ? focus.page : summary.pages?.[0]?.id ?? null, focus?.file);
   $('toolbar').hidden = false; $('zoom').hidden = false;
   setTool('select');
+  if (focus && !api.params.board) playBoard(focus, false);
   comments.reload();
   if (boards.painted()) ready();
   setTimeout(ready, 4000); // never hide the canvas behind the spinner for long
