@@ -855,6 +855,7 @@ async function main() {
   sends = createSends({ clock, toApp: post, tell: boards.tell,
     state: () => ({ app: Boolean(window.webkit?.messageHandlers?.atelierShell), hidden: document.hidden, playing: tool === 'none' ? played.board : null, page }) });
   window.__atelierSent = sends.answered; // the mod: the Quest panel's answer
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) sends.shown(); });
   const shown = () => page;
   turns = createMoves({
     clock, page: shown, showPage, selection, reselect, changed: () => pills?.update(),

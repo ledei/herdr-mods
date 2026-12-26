@@ -68,16 +68,17 @@ test("the reason is one line without quote marks or hidden characters", () => {
   assert.equal(said(" \n "), "");
 });
 
-/** The gates with a clock the test turns; at: what the shell says of itself now. */
-function sends(more = {}) {
+/** The gates with a clock the test turns; at: what the shell says of itself now; open: how long ago the page opened. */
+async function sends(more = {}, open = 2000) {
   const clock = fake(), told = [], app = [], at = { app: true, hidden: false, playing: "Team.dc.html", page: "p", ...more };
   const b = { file: "Team.dc.html", page: "p", loads: 1, ready: true };
   const s = createSends({ clock, state: () => at, toApp: (m) => app.push(m), tell: (to, loads, m) => { if (to.loads === loads) told.push(m); }, now: () => 5000 });
+  await clock.tick(open);
   return { s, b, at, clock, told, app, send: (more) => { s.send(b, message(more)); return told.at(-1); } };
 }
 
-test("a send goes to the app with the moment it was pressed, and the board hears nothing yet", () => {
-  const { app, told, send } = sends();
+test("a send goes to the app with the moment it was pressed, and the board hears nothing yet", async () => {
+  const { app, told, send } = await sends();
   send({ id: "one", extra: 1 });
   assert.equal(app.length, 1);
   assert.match(app[0].ref, /^[0-9a-f-]{36}$/);
@@ -87,7 +88,7 @@ test("a send goes to the app with the moment it was pressed, and the board hears
 
 test("the board hears yes only when the panel said yes", async () => {
   for (const [ok, why, says] of [[true, undefined, { ok: true, why: "" }], [false, "Another quest is open", { ok: false, why: "Another quest is open" }], ["yes", "", { ok: false, why: "The Quest panel did not take them" }], [1, { a: 1 }, { ok: false, why: "The Quest panel did not take them" }]]) {
-    const { s, app, told, clock, send } = sends();
+    const { s, app, told, clock, send } = await sends();
     send({ id: "one" });
     assert.equal(s.answered("not-a-ref", true), false);
     assert.deepEqual(told, []);
@@ -100,7 +101,7 @@ test("the board hears yes only when the panel said yes", async () => {
 });
 
 test("no answer in 5 seconds is a no, and a yes after that says nothing", async () => {
-  const { s, app, told, clock, send } = sends();
+  const { s, app, told, clock, send } = await sends();
   send({ id: "one" });
   await clock.tick(4999);
   assert.deepEqual(told, []);
@@ -110,11 +111,11 @@ test("no answer in 5 seconds is a no, and a yes after that says nothing", async 
   assert.equal(told.length, 1);
 });
 
-test("each gate refuses for its own reason, and nothing goes to the app", () => {
+test("each gate refuses for its own reason, and nothing goes to the app", async () => {
   for (const [says, more, board] of [
     [/only.*in Herdr/i, { app: false }], [/not on the screen/, { hidden: true }], [/plays/, { playing: null }], [/plays/, { playing: "Other.dc.html" }], [/plays/, { page: "q" }], [/loading/, {}, { ready: false }],
   ]) {
-    const x = sends(more);
+    const x = await sends(more);
     Object.assign(x.b, board);
     const r = x.send({ id: "one" });
     assert.equal(r?.ok, false, String(says)); assert.equal(r.id, "one"); assert.match(r.why, says);
@@ -122,18 +123,18 @@ test("each gate refuses for its own reason, and nothing goes to the app", () => 
   }
 });
 
-test("an id that isn't one is refused and never sent back", () => {
+test("an id that isn't one is refused and never sent back", async () => {
   for (const id of [undefined, "", 7, "a".repeat(65), "a b", "a\n", ["a"]]) {
-    const { app, send } = sends(), r = send({ id });
+    const { app, send } = await sends(), r = send({ id });
     assert.equal(r?.ok, false); assert.equal(r.id, null); assert.match(r.why, /id/); assert.deepEqual(app, []);
   }
-  const { app, send } = sends();
+  const { app, send } = await sends();
   send({ id: "a".repeat(64) });
   assert.equal(app.length, 1);
 });
 
 test("not while an agent takes steps in the board, and not for 2 seconds after the last one", async () => {
-  const { s, b, app, clock, send } = sends();
+  const { s, b, app, clock, send } = await sends();
   const one = s.step("Team.dc.html"), two = s.step("Team.dc.html");
   assert.match(send().why, /agent/);
   one();
@@ -154,8 +155,50 @@ test("not while an agent takes steps in the board, and not for 2 seconds after t
   assert.equal(app.length, 2, "steps in another board don't count");
 });
 
-test("one send at a time, but a board that was drawn again may send at once, and doesn't hear the old answer", () => {
-  const { s, b, app, told, send } = sends();
+const FRESH = "Atelier has just come on the screen. Wait two seconds, then send again";
+test("not for 2 seconds after the page has opened or shows again, and a send in that time starts them again", async () => {
+  for (const how of ["opened", "shown again"]) {
+    const { s, app, clock, send } = await sends({}, how === "opened" ? 0 : 9000);
+    if (how !== "opened") s.shown();
+    await clock.tick(1900);
+    assert.equal(send().why, FRESH, `1.9 s after it ${how}`);
+    await clock.tick(1999);
+    assert.equal(send().why, FRESH, "1.999 s after the one that was refused");
+    assert.deepEqual(app, []);
+    await clock.tick(2000);
+    send();
+    assert.equal(app.length, 1, "2 s after the last one that was refused");
+  }
+  const { s, app, clock, send } = await sends();
+  s.shown();
+  await clock.tick(2000);
+  send();
+  assert.equal(app.length, 1, "2 s after it shows, with nothing sent before");
+});
+
+test("whatever else holds a drawing back, one that sends all the time never gets through after the page shows", async () => {
+  for (const [what, hold] of [
+    ["its last send is on its way", ({ send }) => { send(); return () => {}; }],
+    ["an agent takes a step", ({ s }) => s.step("Team.dc.html")],
+    ["it is still loading", ({ b }) => { b.ready = false; return () => { b.ready = true; }; }],
+  ]) {
+    const x = await sends(), free = hold(x), n = x.app.length;
+    x.s.shown();
+    for (let i = 0; i < 100; i++) { if (i === 30) free(); await x.clock.tick(100); x.send(); }
+    assert.equal(x.app.length, n, what);
+  }
+});
+
+test("a drawing that doesn't play can't hold back the one that does", async () => {
+  const { s, app, clock, send } = await sends();
+  s.shown();
+  for (let i = 0; i < 20; i++) { s.send({ file: "Other.dc.html", page: "p", loads: 1, ready: true }, message()); await clock.tick(100); }
+  send();
+  assert.equal(app.length, 1);
+});
+
+test("one send at a time, but a board that was drawn again may send at once, and doesn't hear the old answer", async () => {
+  const { s, b, app, told, send } = await sends();
   send({ id: "one" });
   assert.match(send({ id: "two" }).why, /on their way/);
   assert.equal(app.length, 1);
@@ -213,6 +256,7 @@ test("in the shell", { skip: noChrome, timeout: 180000 }, async (t) => {
   });
   await t.test("what the played board sends goes to the app, and the board hears the panel's yes", async () => {
     await x.play(M);
+    await quiet(); // since the page opened
     const m = await x.give(M, { text: "hi", swarmId: "other" });
     assert.deepEqual(Object.keys(m).sort(), ["at", "changes", "ref", "type", "v"]);
     assert.deepEqual([m.v, m.changes], [3, [CHANGE]]);
@@ -291,6 +335,32 @@ test("in the shell", { skip: noChrome, timeout: 180000 }, async (t) => {
     await v.ev(`window.__kit = window.webkit; delete window.webkit`);
     try { assert.match((await x.give(M)).why, /Herdr/); } finally { await v.ev(`window.webkit = window.__kit`); }
   });
+  assert.deepEqual(await v.ev("__errs"), []);
+});
+
+test("in the shell: a drawing that sends all the time gets nothing through after the page opens or shows again", { skip: noChrome, timeout: 120000 }, async (t) => {
+  const x = await shell(t), { v, sent, got } = x;
+  const hidden = (on) => v.ev(`${on ? `Object.defineProperty(document, "hidden", { configurable: true, value: true })` : "delete document.hidden"}; document.dispatchEvent(new Event("visibilitychange"))`);
+  const tenSeconds = async (when) => {
+    for (let i = 0; i < 20; i++) { // the drawing sends by the real clock: at least once in each half second of the test's
+      const n = (await got(BAD)).length;
+      await until(async () => (await got(BAD)).length > n + 1, "it sends again");
+      await v.ev("__tick(500)");
+    }
+    assert.deepEqual(await sent(), [], when);
+    assert.equal((await got(BAD)).at(-1).why, FRESH);
+  };
+  await x.play(BAD);
+  await tenSeconds("opened");
+  await hidden(true);
+  await v.ev("__tick(6000)");
+  await until(async () => /not on the screen/.test((await got(BAD)).at(-1).why), "it is refused as hidden");
+  await hidden(false);
+  await tenSeconds("shown again");
+  await x.design();
+  await x.play(M);
+  await v.ev("__tick(2000)");
+  assert.equal((await x.give(M)).type, "quest-send", "a person's one send after 2 quiet seconds");
   assert.deepEqual(await v.ev("__errs"), []);
 });
 
@@ -380,8 +450,9 @@ test("a Quest panel that doesn't open is a no, and leaves no changes behind for 
 
 // The whole way with nothing of Atelier's left out: a board in the real shell, in the real native window, with the real mod
 // and atelierd. Only Herdr and the Quest panel are made up, and the panel takes Atelier's place before it answers.
-test("the whole way, and back to a page that is hidden by then", { skip: noWindow, timeout: 120000 }, async (t) => {
-  const s = await serve(t, { boards: { [M]: { x: 0, y: 0, html: drawing(`setInterval(() => got.some((m) => m.ok) || give(), 200); addEventListener("message", (e) => e.data?.__atelier === "sent" && console.warn("sent " + JSON.stringify({ ...e.data, hidden: document.hidden })));`) } } });
+/** The drawing runs js too, and tells the console what it hears; go(active): the panel that shows; play(): the person presses Play. */
+async function wholeWay(t, js) {
+  const s = await serve(t, { boards: { [M]: { x: 0, y: 0, html: drawing(`${js} addEventListener("message", (e) => e.data?.__atelier === "sent" && console.warn("sent " + JSON.stringify({ ...e.data, hidden: document.hidden })));`) } } });
   const quest = path.join(s.root, "data/herdr-swarm/shop-1a2b"), dir = path.join(quest, "drawing"), webDir = path.join(s.root, "data/atelier-web");
   fs.mkdirSync(webDir, { recursive: true });
   fs.cpSync(s.dir, dir, { recursive: true });
@@ -401,9 +472,15 @@ test("the whole way, and back to a page that is hidden by then", { skip: noWindo
   const { view } = start(t), page = (code) => w.js("atelier:1", code);
   await until(() => page(`return document.body.dataset.state === "ready" && !!document.querySelector(".board.live")`), "the canvas is open", 20000);
   await until(async () => !(await page("return document.hidden")), "it is on the screen");
+  await later(2100); // since the page opened
+  return { view, page, told, asked, go: (active) => { herdr.layout = layout(active); },
+    play: () => page(`document.querySelector(".lbl .play").click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`) };
+}
+test("the whole way, and back to a page that is hidden by then", { skip: noWindow, timeout: 120000 }, async (t) => {
+  const { view, page, told, asked, play } = await wholeWay(t, `setInterval(() => got.some((m) => m.ok) || give(), 200);`);
   await until(() => told.length, "the board tries by itself");
   assert.deepEqual([...new Set(told.map((m) => m.why))], ["Only the drawing that plays can send changes"]);
-  await page(`document.querySelector(".lbl .play").click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`);
+  await play();
   const want = await until(() => herdr.shared.get("swarm.drawing"), "the changes are handed over");
   assert.deepEqual([want.swarmId, want.v, want.changes], ["shop-1a2b", 3, [CHANGE]]);
   await until(() => page("return document.hidden"), "the Quest panel has its place");
@@ -413,6 +490,26 @@ test("the whole way, and back to a page that is hidden by then", { skip: noWindo
   herdr.shared.set("swarm.drawingAck", { ref: want.ref, ok: true });
   const yes = await until(() => told.find((m) => m.ok), "the yes reaches the board");
   assert.equal(yes.hidden, true, "in a page that is hidden");
+  assert.deepEqual(view.errors, []);
+});
+
+test("the whole way: a drawing that sends all the time doesn't open the Quest panel again when the person comes back", { skip: noWindow, timeout: 120000 }, async (t) => {
+  const { view, page, told, asked, go, play } = await wholeWay(t, `setInterval(() => give(), 50);`);
+  await play();
+  const want = await until(() => herdr.shared.get("swarm.drawing"), "the changes are handed over");
+  await until(() => page("return document.hidden"), "the Quest panel has its place");
+  herdr.shared.set("swarm.drawingAck", { ref: want.ref, ok: true });
+  await until(() => told.some((m) => m.ok), "the yes reaches the board");
+  await later(2500);
+  told.length = 0;
+  go("atelier");
+  await until(async () => !(await page("return document.hidden")), "the person is back");
+  await later(5000);
+  assert.equal(asked.length, 1, "the Quest panel was opened once");
+  assert.ok(told.filter((m) => m.why === FRESH).length > 20, "it kept sending, and was refused");
+  assert.equal(await page("return document.hidden"), false);
+  await page(`document.querySelector('[data-tool="select"]').click()`);
+  assert.equal(await page(`return document.querySelector(".lbl .play[data-on=true]") === null`), true, "Design stops it");
   assert.deepEqual(view.errors, []);
 });
 
@@ -434,6 +531,7 @@ test("the board that canvas.json names plays at each load of the page, on its ow
   const page = () => v.ev(`document.querySelector("#pages .page-cur").textContent`);
   await until(async () => (await plays()) === FAR, "it plays");
   assert.equal(await page(), "Two");
+  await v.ev("__tick(2000)"); // since the page opened
   assert.equal((await x.give(FAR)).type, "quest-send", "it can send");
   await x.design();
   const file = path.join(s.dir, "canvas.json"), now = JSON.parse(fs.readFileSync(file, "utf8"));
