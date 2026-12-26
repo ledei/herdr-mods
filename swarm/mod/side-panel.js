@@ -17,14 +17,16 @@ const said = ({ words, tail }) => (tail
   : div().flex_1().min_w(0).truncate().child(words));
 
 /** One tab for the main hall and one per side quest (sideView's `main` and `tabs`). `pick(id, cx)` walks into a house. */
-export function tabRow({ main, tabs }, picked, pick) {
+export function tabRow({ main, tabs }, picked, pick, width = 0) {
+  // "5 side quests, 2 run from here" is long: its tab has room for that while the others still have 100 each.
+  const roomy = !main.ask && main.words.length > 24 && width - 24 - 196 >= tabs.length * 100;
   const tab = (id, name, t) => {
-    const on = id === picked;
-    return button(`side-tab-${id}`, `${t.name}, ${t.words}`, (cx) => pick(id, cx)).selected(on).tooltip(`${t.name}: ${t.words}`)
+    const on = id === picked, says = [t.words, t.cause].filter(Boolean).join(". ");
+    return button(`side-tab-${id}`, `${t.name}, ${says}`, (cx) => pick(id, cx)).selected(on).tooltip(`${t.name}: ${says}`)
       .flex().flex_col().flex_1().min_w(0).max_w(230).min_h(44).px(10).py(6).gap(2).items_start().justify_center().rounded(8)
       .border_color(on ? EDGE : NONE).bg(on ? TAB_COLORS.picked : NONE).when(!on, (e) => e.hover((s) => s.bg(TAB_COLORS.hover)))
       // Where the tabs are narrow, "needs you" takes room from the others before a name is cut.
-      .when(Boolean(t.tail), (e) => e.min_w(150))
+      .when(Boolean(t.tail), (e) => e.min_w(150)).when(roomy && t === main, (e) => e.flex_none().w(196))
       .child(div().w_full().truncate().text_size(12.5).font_semibold().text_color(on ? TAB_COLORS.pickedName : TAB_COLORS.name).child(name))
       .child(h_flex().w_full().min_w(0).gap(5).items_center()
         .child(div().flex_none().w(6).h(6).rounded_full().bg(t.dot))
@@ -35,10 +37,10 @@ export function tabRow({ main, tabs }, picked, pick) {
     .children(tabs.map((t) => tab(t.id, t.label, t)));
 }
 
-/** A button of the line under the hall bar, the bar's own size. `busy`: the command is running. */
+/** Pause or Resume, in the hall bar and in the line under the tabs. `busy`: the command is running. */
 export const lineButton = (id, label, busy, onClick) =>
-  button(id, label, onClick).flex().flex_none().h(18).px(8).items_center().rounded(5).bg("#12151fee").border_color(EDGE)
-    .text_size(10).font_medium().text_color(busy ? TAB_COLORS.words : "#e2e8f0").hover((s) => s.bg(TAB_COLORS.hover)).child(label);
+  button(id, label, onClick).flex().flex_none().h(28).px(13).items_center().rounded(99).border_color(EDGE)
+    .text_size(12).font_medium().text_color(busy ? TAB_COLORS.words : "#e2e8f0").hover((s) => s.bg(TAB_COLORS.hover)).child(label);
 
 /**
  * The line under the bar or the tabs: why something stands still and what is still finishing, in words, with its Pause or

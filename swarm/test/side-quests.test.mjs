@@ -697,6 +697,15 @@ test('hall: a task without a house has no tab, and a list of only such tasks sho
   assert.deepEqual(sq.hallView(go(list, '1', 'builder', 'b1'), {}).members, {}, 'its agents are in the main hall');
 });
 
+test('hall: the ones without a house are named beside the others, whatever became of them, so that the main hall can count all of them', () => {
+  const of = (n) => STEPS.slice(0, n), tasks = (n) => of(n).map((_, i) => ({ name: `T${i + 1}`, steps: `${i + 1}` })), apart = { kind: 'separate tasks', journey: '' };
+  const mixed = begin(STEPS, [{ name: 'Dark mode', coordinator: 'dark', steps: '1, 2' }, ...['3', '4'].map((n) => ({ name: `T${n}`, steps: n }))], apart);
+  assert.deepEqual([sq.hallView(mixed, {}).sideQuests.map((q) => q.name), sq.hallView(mixed, {}).direct], [['Dark mode'], ['T3', 'T4']]);
+  assert.deepEqual(sq.hallView(sq.stopSideQuest(mixed, { quest: 's2', why: 'left out' }), {}).direct, ['T3', 'T4'], 'a stopped one still counts');
+  assert.deepEqual(sq.hallView(begin(of(3), tasks(3), apart), {}).direct, ['T1', 'T2', 'T3']);
+  assert.equal('direct' in sq.hallView(begin(), {}), false, 'none: nothing is said about them');
+});
+
 // ---- Post 125: a finished side quest is one that works now ----
 
 const both = (opts) => finishQuest(finishQuest(begin(undefined, undefined, opts), 's1'), 's2');

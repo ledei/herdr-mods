@@ -16,6 +16,19 @@ export function showChat(boxes, swarmId) {
   return { boxes: { ...boxes, [swarmId]: { ...box, hidden: false } }, restore: box.scroll };
 }
 export const isHidden = (boxes, swarmId) => Boolean(boxes?.[swarmId]?.hidden);
+
+/**
+ * The part above the chat (Studio, Plan or Tabs), kept beside the chats under a key that no quest has: one height for all
+ * three and for every quest, and the quests where it is hidden. Only one side is away at a time: a hidden chat wins.
+ */
+const STAGE = "#stage", STAGE_PT = 380, STAGE_MIN = 150, CHAT_MIN = 120;
+export const stageHeight = (boxes) => (Number.isFinite(boxes?.[STAGE]?.height) ? Math.max(STAGE_MIN, boxes[STAGE].height) : STAGE_PT);
+export const stageHidden = (boxes, swarmId) => Boolean(boxes?.[STAGE]?.hidden?.[swarmId]) && !isHidden(boxes, swarmId);
+export const setStageHeight = (boxes, height) => ({ ...boxes, [STAGE]: { ...boxes[STAGE], height } });
+export const hideStage = (boxes, swarmId, hidden) => ({ ...boxes, [STAGE]: { ...boxes[STAGE], hidden: { ...boxes[STAGE]?.hidden, [swarmId]: hidden } } });
+/** The height the line may have: the part above keeps 150, the chat 120 of the `chat` points it has while that part is `stage` high. */
+export const stageFit = (height, stage, chat) => Math.round(Math.max(STAGE_MIN, Math.min(stage + chat - CHAT_MIN, height)));
+
 /** Posts that arrived while the chat was hidden (not from the person). */
 export function unreadCount(boxes, swarmId, posts) {
   const box = boxes?.[swarmId];
