@@ -11,11 +11,28 @@ const FLY = { fit: [200, 'cubic-bezier(.2, .8, .2, 1)'], back: [200, 'cubic-bezi
  *  or at the end of a flight; onHand(): the person is about to pan or zoom. */
 export function createCamera(view, layer, { onMove, onZoom, onSettle, onHand }) {
   let s = 1, tx = 0, ty = 0, shownS = null, raf = 0, settle = 0;
+  // The lift: how far the view stands higher on screen than ty says, so that Tweaks does not cover the board that plays
+  // (main.js). Kept apart from the view, in the layer's own `translate`, which the computed transform leaves out.
+  let lift = 0, up = false; // up: the layer may be raised, or on its way down
   let flight = null; // {anim, aim, how, end}: s, tx and ty are already where it goes
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
   const css = () => `translate(${tx}px, ${ty}px) scale(${s})`;
   const shown = () => new DOMMatrix(getComputedStyle(layer).transform);
+  const standing = () => parseFloat(getComputedStyle(layer).translate.split(' ')[1]) || 0; // as on screen, mid-glide too
+  const raise = (y, glide) => {
+    layer.style.transition = glide ? 'translate .2s cubic-bezier(.77, 0, .175, 1)' : 'none'; // no transitionend is waited for: a hidden page never sends one
+    layer.style.translate = y ? `0px ${y}px` : '';
+  };
+  /** Takes the lift off, and says whether the layer was raised: its transform is then to be written in the same step. */
+  const drop = () => { const was = up; if (up) { lift = 0; up = false; raise(0); } return was; };
+  /** The lift goes into the view, so nothing moves on screen: the person or an agent moves it from here. */
+  function fold() {
+    if (!up) return;
+    ty += standing();
+    drop();
+    layer.style.transform = css();
+  }
   const zoomed = (z) => { if (z !== shownS) { layer.style.setProperty('--s', z); layer.classList.toggle('far', z < 0.2); shownS = z; onZoom(z); } };
   const rest = () => { if (!flight) { layer.classList.remove('moving'); onSettle(); } };
   function apply() {
@@ -53,6 +70,7 @@ export function createCamera(view, layer, { onMove, onZoom, onSettle, onHand }) 
   /** Flies to aim() → {s, tx, ty}. Resolves true there, false when something took hold of the view. */
   function fly(aim, how) {
     stop();
+    fold();
     const from = css();
     ({ s, tx, ty } = aim());
     if (reduced.matches || document.hidden) { apply(); return Promise.resolve(true); }
@@ -69,11 +87,12 @@ export function createCamera(view, layer, { onMove, onZoom, onSettle, onHand }) 
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) flight?.anim.finish(); }); // no frames there: it would never end
   function zoomAt(factor, cx, cy) {
+    fold();
     const n = clamp(s * factor);
     tx = cx - (cx - tx) * (n / s); ty = cy - (cy - ty) * (n / s); s = n;
     apply();
   }
-  const pan = (dx, dy) => { tx += dx; ty += dy; apply(); };
+  const pan = (dx, dy) => { fold(); tx += dx; ty += dy; apply(); };
   /** The zoom at which fit shows rect. */
   const scaleOf = (rect, { pad = 48, top = pad, bottom = 80, most = 1 } = {}) =>
     Math.min((view.clientWidth - pad * 2) / Math.max(rect.w, 1), (view.clientHeight - top - bottom) / Math.max(rect.h, 1), most);
@@ -86,7 +105,25 @@ export function createCamera(view, layer, { onMove, onZoom, onSettle, onHand }) 
   };
   // Animated only for an explicit fit.
   function fit(rect, { animate = false, ...room } = {}) { if (animate) fly(on(rect, room), 'fit'); else set(on(rect, room)()); }
-  function set(v) { stop(); ({ s, tx, ty } = v); apply(); }
+  function set(v) {
+    stop();
+    const raised = drop();
+    ({ s, tx, ty } = v);
+    if (raised) layer.style.transform = css(); // else one frame shows the old view without its lift
+    apply();
+  }
+  /** Raises the view by y screen px (0: back down); glides unless atOnce, less motion or a hidden page. False: already so. */
+  function setLift(y, atOnce) {
+    if (y === lift) return false;
+    lift = y;
+    if (y) up = true;
+    raise(-y, !(atOnce || reduced.matches || document.hidden));
+    return true;
+  }
+  /** A glide ends where it is, until the next setLift. */
+  function freeze() { if (up) { const y = standing(); raise(y); lift = -y; } }
+  const land = () => { if (up) layer.style.transition = 'none'; }; // a glide is at its end at once
+  document.addEventListener('visibilitychange', () => { if (document.hidden) land(); });
 
   const take = () => { stop(); onHand(); };
   let held = false; // hold(true): the person can neither pan nor zoom; fit and set still move it (Play full screen)
@@ -104,7 +141,14 @@ export function createCamera(view, layer, { onMove, onZoom, onSettle, onHand }) 
 
   return {
     pan, zoomAt, fit, on, fly, stop, set, resized, scaleOf, hold: (yes) => { held = yes; },
-    get: () => ({ s, tx, ty }),
+    lift: setLift, fold, freeze, land,
+    lifted: () => lift !== 0,
+    /** The view as it is on screen; base: without the lift, the one to keep (Back, a page, full screen). snapshot and
+     *  restore: both, for a picture that puts the view back as it was. */
+    get: () => ({ s, tx, ty: ty - lift }),
+    base: () => ({ s, tx, ty }),
+    snapshot: () => ({ s, tx, ty, lift }),
+    restore(v) { set({ s: v.s, tx: v.tx, ty: v.ty }); setLift(v.lift, true); },
     /** What is in the middle, and the zoom: the same place at every size. at: the aim for it. */
     place: () => ({ x: (view.clientWidth / 2 - tx) / s, y: (view.clientHeight / 2 - ty) / s, s }),
     at: (p) => () => ({ s: p.s, tx: view.clientWidth / 2 - p.x * p.s, ty: view.clientHeight / 2 - p.y * p.s }),

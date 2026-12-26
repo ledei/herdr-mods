@@ -252,6 +252,9 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
     chosen(on) { if (unsaved) return; wants = !!on; if (!playing) apply(); }, // unsaved: the echo of an earlier choice here
     toggle() { choose(!open); },
     isOpen: () => open,
+    /** The person's choice, also while nothing plays. */
+    wanted: () => wants,
+    panel,
     // The board to tweak may have changed (a selection, a page, the view moved).
     retarget() {
       const f = target() || null;
