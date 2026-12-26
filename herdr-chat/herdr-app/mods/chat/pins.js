@@ -7,7 +7,8 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon } from "./util.js";
-import { ago, lineMarkdown, markedLines, posterRows, tabShown, unseenCount } from "./pinview.js";
+import { ago, lineMarkdown, markedLines, posterRows, questionWaits, tabShown, unseenCount } from "./pinview.js";
+import { PinQuestions } from "./questions.js";
 import { prose } from "./rich.js";
 
 const CARD_W = 340;
@@ -27,8 +28,11 @@ export function bindPinKeys(cx) {
 
 // A list capped at `maxH` that scrolls, its bar beside it. Not overflow_y_scrollbar(): with only a
 // max height it takes its content's height, so it clips and never scrolls.
-const scrolls = (id, maxH, inner) => div().relative()
-  .child(div().id(id).max_h(maxH).overflow_y_scroll().child(inner))
+// `shrinks`: it also gives way when the card has less room than `maxH` (a dialog card under the chat).
+// `gutter`: room for the bar beside what scrolls, taken from the card's padding, so a field's edge is not under it.
+const scrolls = (id, maxH, inner, shrinks, gutter = 0) => div().relative().when(shrinks, (e) => e.flex().flex_col().min_h(0).flex_shrink_1())
+  .when(gutter > 0, (e) => e.mr(-gutter))
+  .child(div().id(id).max_h(maxH).when(shrinks, (e) => e.min_h(0).flex_shrink_1()).when(gutter > 0, (e) => e.pr(gutter)).overflow_y_scroll().child(inner))
   .child(Scrollbar.vertical(id).absolute().inset_0());
 
 // The card and its tab lie over the chat: the wheel and a press on them stay with them, or the chat under
@@ -70,10 +74,16 @@ export class PinCard {
     this.dirty = false;
     this.h = 0; // the timeline's size (layout px)
     this.w = 0;
+    this.questions = new PinQuestions(v);
   }
 
   get pins() {
     return this.v.store.state.pins ?? null;
+  }
+
+  // The open questions.
+  count() {
+    return this.questions.count();
   }
 
   // ⌘⌥P and a click on the tab. A key opens at once (no motion on a keyboard action).
@@ -82,6 +92,8 @@ export class PinCard {
     if (this.open) return this.close(cx);
     this.open = true;
     if (key) this.keyed = true;
+    // Opened, it shows what waits for an answer; a question that comes while it is open switches nothing.
+    this.tab = this.count() ? "questions" : this.tab === "questions" ? "poster" : this.tab;
     this.marks = this.pins.marks ?? [];
     if (this.pins.unseen || this.pins.marks?.length) this.v.req("pin_seen", {}, cx).catch(() => {});
     if (!key) {
@@ -97,6 +109,7 @@ export class PinCard {
 
   close(cx) {
     if (this.ta) this.done(cx);
+    this.questions.closed();
     this.open = false;
     this.marks = [];
     this.under = this.over = false; // no move is seen over a card that is gone
@@ -319,17 +332,21 @@ export class PinCard {
     if (!tabShown(p, this.keyed || this.open)) return [];
     this.syncEditor();
     const agent = this.v.providerName();
-    const count = unseenCount(p);
+    const count = this.count();
+    const unseen = unseenCount(p);
     const cardTop = EDGE;
     const closedTop = Math.max(EDGE, Math.min(Math.round(this.h * 0.32), this.h - 120));
+    const tip = count ? `Pinned, ${count} open question${count === 1 ? "" : "s"}` : unseen ? `Pinned: new from ${agent}` : "Pinned";
     const tab = keeps(v_flex().id("pins-tab"), null, () => { this.under = true; }).absolute().w(TAB_W).pt(10).pb(8).gap(8).items_center()
       .bg(t.surface).border_1().border_r_0().border_color(t.border).rounded_l(14).cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .tooltip(this.open ? "Close (Esc)" : count ? `Pinned: ${count} new from ${agent}` : "Pinned")
+      .tooltip(this.open ? "Close (Esc)" : tip)
       .on_click((_e, cx) => this.toggle(cx))
-      .child(icon("pin", 14).text_color(t.foreground))
+      .child(div().relative().child(icon("pin", 14).text_color(t.foreground))
+        // The agent changed the poster or a pin since the card was last open.
+        .children(unseen && !this.open ? [div().id("pins-dot").absolute().top(-3).right(-4).w(7).h(7).rounded_full().bg(t.accent)] : []))
       .child(this.open ? icon("x", 12).text_color(t.muted)
-        : count ? div().w(16).h(16).rounded_full().bg(t.blocked).flex().items_center().justify_center()
+        : count ? div().id("pins-count").w(16).h(16).rounded_full().bg(questionWaits(p) ? t.blocked : t.accent).flex().items_center().justify_center()
           .text_size(9.5).font_bold().text_color(t.background).child(String(Math.min(count, 99)))
           : div().h(0));
     if (!this.open) return [tab.right(0).top(closedTop)];
@@ -356,24 +373,36 @@ export class PinCard {
       .children(this.ta ? [] : [div().absolute().inset_0().child(prose("pins-blank", "", null, false).size_full())])
       .child(v_flex().gap(2)
         .child(div().text_size(14).font_semibold().child("Pinned"))
-        .child(div().text_size(11.5).text_color(t.muted).child(`You and ${agent} both edit this. ${agent} reads it before each turn.`)))
+        .child(div().text_size(11.5).text_color(t.muted).child(this.tab === "questions" ? "Answer when you like. What the agent waits for comes first."
+          : this.tab === "messages" ? `Messages you or ${agent} pinned.` : `You and ${agent} both edit this. ${agent} reads it before each turn.`)))
       .child(this.segments(t, p))
-      .child(this.tab === "poster" ? this.posterPane(t, p, agent) : this.messagesPane(t, p, agent));
+      .child(this.tab === "questions" ? this.questionsPane(t) : this.tab === "poster" ? this.posterPane(t, p, agent) : this.messagesPane(t, p, agent));
     const joined = tab.left(x - TAB_W + 1).top(tabTop).opacity(enter ? 0 : 1).transition("opacity", { duration: OPEN_MS, easing: "ease-out" });
     return [card, joined];
   }
 
+  // Poster and Messages, and Questions while one is open (it stays until another is pressed).
   segments(t, p) {
-    const seg = (id, label, extra) => {
+    const seg = (id, label, extra, red) => {
       const on = this.tab === id;
-      return h_flex().id(`pins-seg-${id}`).flex_1().h(26).gap(6).rounded(8).items_center().justify_center().text_size(12)
+      return h_flex().id(`pins-seg-${id}`).flex_none().h(28).px(12).gap(6).rounded(8).items_center().justify_center().text_size(12)
         .when(on, (e) => e.bg(t.raised).font_semibold().text_color(t.foreground).border_1().border_color(t.border))
         .when(!on, (e) => e.text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => { if (this.ta) this.done(cx); this.tab = id; cx.notify(); }))
-        .child(label).children(extra ? [div().text_size(11).text_color(t.dim).child(extra)] : []);
+        .child(label).children(extra ? [div().min_w(16).h(16).px(4).rounded(8).flex().items_center().justify_center()
+          .bg(red ? t.blocked : t.selected ?? t.hover).text_color(red ? t.background : t.foreground).text_size(10).font_semibold().child(extra)] : []);
     };
-    return h_flex().p(3).gap(3).rounded(11).bg(t.background).border_1().border_color(t.border)
-      .child(seg("poster", "Poster")).child(seg("messages", "Messages", p.pins.length ? String(p.pins.length) : null));
+    const count = this.count();
+    return h_flex().p(3).gap(3).items_center().rounded(11).bg(t.background).border_1().border_color(t.border)
+      .child(seg("poster", "Poster")).child(seg("messages", "Messages", p.pins.length ? String(p.pins.length) : null))
+      .children(count || this.tab === "questions" ? [div().flex_1(), div().w(1).h(16).mr(2).bg(t.border),
+        seg("questions", "Questions", count ? String(count) : null, questionWaits(p))] : []);
+  }
+
+  questionsPane(t) {
+    const [list, footer] = this.questions.view(t, { agent: this.v.providerName(), md: (id, text) => this.md(id, { above: 0, below: 0 }, text) });
+    // The list gives way, so the button under it stays in the card.
+    return v_flex().gap(12).min_h(0).flex_shrink_1().child(scrolls("pins-questions", Math.max(120, this.h - 270), list, true, 12)).children(footer);
   }
 
   posterPane(t, p, agent) {
@@ -401,10 +430,10 @@ export class PinCard {
     const body = p.poster.trim()
       ? v_flex().gap(1).children(rows.map((r) => this.line(t, r, marked.slice(r.line, r.last + 1).some(Boolean))))
       : div().text_color(t.dim).child("Nothing here yet. Press Edit to write the goal, what was decided and what comes next.");
-    const poster = div().id("pins-poster").rounded(12).bg(t.background).border_1().border_color(t.border).overflow_hidden()
+    const poster = div().id("pins-poster").flex().flex_col().min_h(0).flex_shrink_1().rounded(12).bg(t.background).border_1().border_color(t.border).overflow_hidden()
       .text_size(12.5).line_height("19px")
-      .child(scrolls("pins-poster-scroll", Math.max(120, this.h - 260), div().px(12).py(10).child(body)));
-    return v_flex().gap(12).child(poster).child(this.posterFoot(t, p, agent));
+      .child(scrolls("pins-poster-scroll", Math.max(120, this.h - 260), div().px(12).py(10).child(body), true));
+    return v_flex().gap(12).min_h(0).flex_shrink_1().child(poster).child(this.posterFoot(t, p, agent));
   }
 
   // One row's Markdown, markable unless a drag started in the chat. No raw HTML: lineMarkdown escapes it in a
@@ -479,7 +508,7 @@ export class PinCard {
         .child(div().id(`pins-go-${pin.id}`).text_size(12.5).line_height("19px").cursor_pointer().hover((s) => s.text_color(t.foreground))
           .tooltip("Scroll to this message").on_click((_e, cx) => this.v.revealMessage(pin, cx))
           .child(pin.text.length > 280 ? `${pin.text.slice(0, 279).trimEnd()}…` : pin.text));
-    })));
-    return v_flex().gap(10).child(list).child(div().text_size(11.5).text_color(t.dim).child("A click on a pin scrolls the chat to that message."));
+    })), true);
+    return v_flex().gap(10).min_h(0).flex_shrink_1().child(list).child(div().text_size(11.5).text_color(t.dim).child("A click on a pin scrolls the chat to that message."));
   }
 }

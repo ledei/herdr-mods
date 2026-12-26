@@ -47,6 +47,7 @@ import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
 import { PinCard } from "./pins.js";
+import { quotedQuestions } from "./pinview.js";
 import { holdChatText } from "./rich.js";
 import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
@@ -1172,7 +1173,7 @@ export default class HerdrChat extends View {
     this.syncSideChat(cx);
     // A permission or questions card leaves the keyboard in the composer
     // (number keys, Enter and Esc answer while it's empty).
-    const dialogChanged = this.dialog.sync(s.dialog);
+    const dialogChanged = this.syncDialog();
     if (dialogChanged && s.dialog?.method === "questions") this.timeline.toBottom();
     this.composer.dialogKeys = s.dialog?.method === "select" || s.dialog?.method === "confirm";
     this.composer.askCard = s.dialog?.method === "permission" || s.dialog?.method === "questions" ? s.dialog.method : null;
@@ -1188,6 +1189,34 @@ export default class HerdrChat extends View {
     if (!samePlan(this.planShown, s.plan)) this.planOpen = false;
     if (!runningTasks(s).length) this.tasksOpen = false;
     this.planShown = s.plan;
+  }
+
+  // The pin's questions have their fields before anything draws them, and the card in the chat takes a kept
+  // question's: the same words in both places. True when the card shows another dialog.
+  syncDialog() {
+    this.pinCard.questions.sync();
+    const q = this.keptQuestion();
+    return this.dialog.sync(this.store.state.dialog, q ? this.pinCard.questions.form(q) : null);
+  }
+
+  // The dialog as a question the pin keeps, or null: a permission card, an older host, a pins file that can't be
+  // written.
+  keptQuestion(d = this.store.state.dialog) {
+    return d && d.method !== "permission" ? this.pinCard.questions.list?.find((q) => q.id === d.id) ?? null : null;
+  }
+
+  // The dialogs behind the card in the chat: not the questions closed there.
+  pendingDialogs() {
+    return this.store.state.dialogsPending - (this.pinCard.questions.list ?? []).filter((q) => q.closed && q.state === "waiting").length;
+  }
+
+  // The card's part of the debug dump. A private answer is in none.
+  dialogDump() {
+    const d = this.store.state.dialog;
+    if (!d) return null;
+    const hidden = this.keptQuestion()?.private;
+    return { id: d.id, method: d.method, title: d.title, value: !hidden && this.dialog.field ? this.dialog.value() : null, commandShown: this.dialog.commandShown ?? null,
+      ...(hidden ? {} : this.dialog.form?.debugState()) };
   }
 
   // ---- ops ------------------------------------------------------------------------
@@ -1297,9 +1326,11 @@ export default class HerdrChat extends View {
     // comes back as `editorText` instead). A send that timed out or lost the link may have gone through
     // all the same: the draft comes back, with a warning.
     const sendTimeout = 90_000; // past the host's wait for a starting agent (2 × 30 s) and its 1.5 s for the reply
+    // The pin's questions this message still answers (an answer edited back from the queue).
+    const questions = /^\/\S/.test(sendText) ? [] : quotedQuestions(this.store.state.pins, editing?.questions, sendText);
     cx.spawn(async (cx) => {
       try {
-        await this.req("send", { text: sendText, ...(images.length ? { images } : {}), mode }, cx, { timeout: sendTimeout });
+        await this.req("send", { text: sendText, ...(images.length ? { images } : {}), mode, ...(questions.length ? { questions } : {}) }, cx, { timeout: sendTimeout });
       } catch (e) {
         if (pendingCtx && !this.pendingSideContext) this.pendingSideContext = pendingCtx;
         this.toComposer(draft.text, draft.images, draft.attachments);
@@ -1976,7 +2007,7 @@ export default class HerdrChat extends View {
     if (op === "edit") {
       return this.fire("queue_edit", { message: id }, cx, (d, cx) => {
         this.toComposer(d?.text ?? "", (d?.images ?? []).map((path) => ({ path })));
-        this.editingQueued = { lane };
+        this.editingQueued = { lane, questions: [...(this.editingQueued?.questions ?? []), ...(d?.questions ?? [])] };
         const k = chordOf("steer") === "enter" || !chordOf("steer") ? "Enter" : keyHint("steer");
         this.flash(lane === "followUp" ? `Editing a follow-up: ${k} queues it again` : `Editing a steer: ${k} steers with it`, cx);
         this.debug.mark();
@@ -2325,6 +2356,8 @@ export default class HerdrChat extends View {
   answer(kind, value, cx) {
     const d = this.store.state.dialog;
     if (!d) return;
+    const kept = this.keptQuestion(d);
+    if (kept) return this.answerKept(kept, kind, value, cx);
     let args;
     if (kind === "cancel") args = { dialog: d.id, cancelled: true };
     else if (kind === "confirm") args = { dialog: d.id, confirmed: Boolean(value) };
@@ -2334,6 +2367,23 @@ export default class HerdrChat extends View {
     else args = { dialog: d.id, value };
     this.lastAnswer = { ...args, at: Date.now() };
     this.fire("dialog_answer", args, cx);
+    this.composer.focus();
+  }
+
+  // The card of a question the pin keeps. Closing it closes it in the chat only: the agent still waits, and the
+  // pin keeps it. An answer goes as one from the pin, with the same results.
+  answerKept(q, kind, value, cx) {
+    if (kind === "cancel") {
+      this.lastAnswer = { dialog: q.id, closed: true, at: Date.now() };
+      this.fire("pin_close", { question: q.id }, cx);
+    } else {
+      const fields = kind === "answers" ? value && { answers: value }
+        : kind === "confirm" ? { confirmed: Boolean(value) }
+        : { value: kind === "submit" ? this.dialog.value() : value };
+      if (!fields) return;
+      this.lastAnswer = { dialog: q.id, ...(q.private ? {} : fields), at: Date.now() };
+      this.pinCard.questions.send([{ question: q.id, ...fields }], cx);
+    }
     this.composer.focus();
   }
 
@@ -3594,8 +3644,7 @@ export default class HerdrChat extends View {
       sessionFile: s.sessionFile, sessionName: s.sessionName, usage: s.usage, limits: s.limits ?? null, queue: s.queue,
       tasks: runningTasks(s).length ? { running: runningTasks(s).length, listed: s.tasks.length, open: Boolean(this.tasksOpen) } : null,
       plan: s.plan?.steps?.length ? { ...planProgress(s.plan), steps: s.plan.steps.map((x) => [x.text, x.status]), open: Boolean(this.planOpen) } : null,
-      dialog: s.dialog ? { id: s.dialog.id, method: s.dialog.method, title: s.dialog.title, value: this.dialog.field ? this.dialog.value() : null, commandShown: this.dialog.commandShown ?? null,
-        ...this.dialog.form?.debugState() } : null,
+      dialog: this.dialogDump(),
       statuses: s.statuses.map((x) => ({ key: x.key, text: x.spans.map((y) => y.text).join("") })),
       widgets: s.widgets.map((w) => w.key), commands: s.commands.length, commandNames: s.commands.map((c) => c.name),
       items: this.store.items.map((it) => ({ id: it.id, kind: it.kind, ...(it.parent ? { parent: it.parent } : {}), ...(it.status ? { status: it.status } : {}), ...(it.streaming ? { streaming: true } : {}),
@@ -4110,7 +4159,7 @@ export default class HerdrChat extends View {
     const sendKey = keyName("steer", "Enter");
     const followKey = keyName("followUp", null);
     const hintText = this.flashText?.text ?? (s.dialog
-      ? (inlineQuestion ? "Answer in chat · Esc cancels" : s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels")
+      ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : `Answer ${inlineQuestion ? "in chat" : "above"} · Esc ${this.keptQuestion() ? "closes" : "cancels"}`)
       : working
         ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
         : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ mentions", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
@@ -4124,7 +4173,7 @@ export default class HerdrChat extends View {
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
-      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c)))
+      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialog.view(s.dialog, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx), c)))
       .when(Boolean(quickPrompt), (e) => e.child(quickPrompt))
       .children([widgetTray(this, above, t), queueChips(this, s, t), taskStrip(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
@@ -4169,7 +4218,7 @@ export default class HerdrChat extends View {
         id: `inline-dlg-${s.dialog.id}`,
         kind: "inline",
         gap: SPACE.block,
-        render: () => this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c, { inline: true }),
+        render: () => this.dialog.view(s.dialog, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx), c, { inline: true }),
       });
     } else if (inlineQuick) {
       timelineRows.push({

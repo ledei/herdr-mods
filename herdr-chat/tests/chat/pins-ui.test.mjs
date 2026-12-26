@@ -52,7 +52,7 @@ class FakeTA {
 
 const STUBS = {
   "gpui-kit": "export const div = () => globalThis.__el(); export const svg = () => globalThis.__el(); export const image = () => globalThis.__el(); export class View {}",
-  "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Scrollbar = { vertical: () => globalThis.__el() }; export const Textarea = { new: () => globalThis.__el() }; export const TextView = { markdown: (id, text) => globalThis.__el().id(id).child(text) };",
+  "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Scrollbar = { vertical: () => globalThis.__el() }; export const InputState = globalThis.__TA; export const Input = { new: () => globalThis.__el() }; export const Textarea = { new: () => globalThis.__el() }; export const TextView = { markdown: (id, text) => globalThis.__el().id(id).child(text) };",
   herdr: "export const appHome = () => '/tmp'; export const settings = () => ({}); export const theme = () => globalThis.__theme;",
 };
 globalThis.__el = el;
@@ -107,11 +107,12 @@ test("pins ui: the tab stays hidden with nothing pinned; a key opens the card an
   assert.equal(draw(card).length, 1, "closed, the key keeps the tab for this chat");
 });
 
-test("pins ui: closed, the tab counts the agent's changes; an older host shows nothing", () => {
+test("pins ui: closed, the agent's changes give a dot, not a number; an older host shows nothing", () => {
   assert.deepEqual(draw(view(null).card), []);
   const { card } = view(state({ poster: "# Goal", unseen: 2 }));
   const [tab] = draw(card);
-  assert.match(textOf(tab), /\b2\b/);
+  assert.ok(byId(tab, "pins-dot"));
+  assert.doesNotMatch(textOf(tab), /\d/);
 });
 
 test("pins ui: open, the poster with the agent's lines marked, its edit in the footer with Undo; seen goes to the host", async () => {
