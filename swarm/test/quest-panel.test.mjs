@@ -742,6 +742,23 @@ test("a chat that is read at its end stays at its end when it gets lower, and on
   feed(300);
   feed(200);
   assert.deepEqual(asked, [2], "somebody reads older posts");
+
+  // A narrower panel: the words wrap, so there is more to scroll while the place stays the same.
+  const narrower = (y, then = y) => {
+    asked.length = 0;
+    view.feedScroll.content_size = () => ({ height: 1000 });
+    view.feedScroll.viewport_size = () => ({ height: 200 });
+    view.feedScroll.offset = () => ({ y });
+    feed(200);
+    const size = byId(view.render(cx), "swarm-board-feed").on.size;
+    view.feedScroll.content_size = () => ({ height: 1400 });
+    view.feedScroll.offset = () => ({ y: then });
+    size({ width: 280, height: 200 }, cx);
+    return asked;
+  };
+  assert.deepEqual(narrower(800), [2], "still at the end");
+  assert.deepEqual(narrower(100), [], "older posts stay where they are");
+  assert.deepEqual(narrower(800, 300), [], "scrolled up since the last draw");
 });
 
 const house = (id, name) => ({ id, name, state: "working", working: 1 });

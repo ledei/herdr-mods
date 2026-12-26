@@ -2266,18 +2266,20 @@ export default class SwarmStudio extends View {
     // Hide chat: the list fades out (200 ms ease-out, opacity only; the kit has no transform), then takes no space and the
     // Hall grows into it. The list stays mounted so its scroll position is kept.
     const hidden = isHidden(this.chatBoxes, st.swarmId);
-    const folded = this.chatFolded(st.swarmId);
+    const folded = this.chatFolded(st.swarmId), scroll = this.feedScroll, at = scroll.offset?.().y, atEnd = at + scroll.viewport_size?.().height >= scroll.content_size?.().height - 1; // the last layout's
     return v_flex().id("swarm-board-feed").min_h(0).w_full()
       .when(folded, (el) => el.flex_none().h(0))
       .when(!folded, (el) => el.flex_grow(1).flex_shrink(1).flex_basis(120))
       .opacity(hidden ? 0 : 1)
       .when(!this.reduceMotion, (el) => el.transition("opacity", { duration: 200, easing: "ease-out" }))
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
-      // The line, a question or the studio takes room from the chat: who reads the newest post keeps seeing it.
+      // The line, a question or the studio takes room from the chat, or the panel gets narrower and the words wrap: who reads
+      // the newest post keeps seeing it.
       .on_size_change((size) => {
-        const now = size.height / (settings()?.zoom || 1), was = this.feedPt;
+        const now = size.height / (settings()?.zoom || 1), was = this.feedPt, y = this.feedScroll.offset().y, wide = this.feedWide;
         this.feedPt = now;
-        if (now < was && rows.length && !folded && this.feedScroll.offset().y + was >= this.feedScroll.content_size().height - 1) this.feedScroll.scroll_to_item(rows.length - 1);
+        this.feedWide = size.width;
+        if (rows.length && !folded && ((now < was && y + was >= this.feedScroll.content_size().height - 1) || (size.width < wide && atEnd && y === at))) this.feedScroll.scroll_to_item(rows.length - 1);
       })
       .children(items);
   }

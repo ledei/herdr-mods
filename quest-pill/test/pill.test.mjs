@@ -32,7 +32,7 @@ const herdr = `
   export const focused = () => ({ tab: "tb1" });
   export const agents = () => globalThis.__agents ?? [{ address: "t1", tab: "tb1" }];
   export const terminals = () => globalThis.__terminals ?? [{ address: "t1", cwd: "/repo" }];
-  export const settings = () => ({ zoom: 1 });
+  export const settings = () => ({ zoom: globalThis.__zoom ?? 1 });
   export const layout = () => globalThis.__layout ?? null;
   export const run = (...a) => { globalThis.__opened.push(a); };
   export const openOverlay = (o) => { globalThis.__opened.push(o); return "o1"; };
@@ -392,6 +392,14 @@ test("in a narrow chat the finished bar keeps both its buttons whole: they go be
     assert.match(await at(320, () => textOf(show(view, cx, keep))), /1 of 4 steps done/);
     const many = { ...keep, list: { ...keep.list, bar: { ...keep.list.bar, text: "12 of 12 steps done" } } }, bad = { ...keep, list: { ...keep.list, bar: { ...keep.list.bar, text: "3 of 4 steps done, 1 check failed" } } };
     const where = (q) => at(700, () => { const el = show(view, cx, q); return [Boolean(byId(el, "qp-below")), textOf(byId(el, "qp-text") && { __node: byId(el, "qp-text") })]; });
+    // Bigger text in Herdr leaves less room in the same window.
+    globalThis.__zoom = 2;
+    assert.deepEqual(await seen(700), [false, false, true, true]);
+    delete globalThis.__zoom;
+    // While it closes, a second press does nothing, and the button says so.
+    view.busyBy.q1 = true;
+    assert.deepEqual([byId(show(view, cx, keep), "qp-complete").handlers.click, /Completing…/.test(textOf(show(view, cx, keep)))], [undefined, true]);
+    delete view.busyBy.q1;
     assert.deepEqual(await where(many), [false, "12 of 12 done"]);
     assert.deepEqual(await where(bad), [true, "3 of 4 steps done, 1 check failed"]);
     // The older bars and the question are no wider than the chat either, and only their words give way.
