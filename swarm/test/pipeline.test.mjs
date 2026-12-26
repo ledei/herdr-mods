@@ -520,7 +520,7 @@ test('finish line: it changes only when the person names the question, and the r
   await s.srv.personPost(s.id, `#${seq} no, wait`);
   await assert.rejects(answer({ person_post: first }), new RegExp(`#${first + 1}`), 'a later answer replaces it');
   await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
-  await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
+  await s.srv.personPost(s.id, `#${seq}: Yes.\nYes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
   await s.post('check', 'VERIFIED whole quest');
   await answer();

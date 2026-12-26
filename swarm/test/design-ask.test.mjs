@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setup } from './fake/side-run.mjs';
-import { decisionBlocks, decisionsOf } from '../lib/decisions.mjs';
+import { answeredQuestion, decisionBlocks, decisionsOf } from '../lib/decisions.mjs';
 import { readDesigns } from '../lib/designs.mjs';
 import { swarmPaths } from '../lib/store.mjs';
 
@@ -168,4 +168,101 @@ test('design: only the coordinator asks the person', async () => {
   await s.call('swarm_add', { name: 'read', role: 'researcher', workspace: 'reviewer', provider: 'claude', brief: 'read', task: 't' });
   assert.throws(() => s.as('read').design(s.id, 'ask', ['--canvas', s.canvas, '--board', 'Home']), /coordinator only/);
   assert.deepEqual(s.questions(), []);
+});
+
+test('design: a picture that is older than the board is not asked about, and nothing is asked or saved', async () => {
+  const s = await drawn();
+  const board = path.join(s.canvas, 'Home.dc.html');
+  const shot = path.join(s.shots, fs.readdirSync(s.shots).find((f) => f.endsWith('-Home.png')));
+  const own = path.join(s.tmp, 'own.png');
+  fs.writeFileSync(own, png('own'));
+  const at = (file, second) => fs.utimesSync(file, second, second);
+  at(shot, 1000); at(own, 1000); at(board, 1001);
+  assert.throws(() => s.ask(), /picture[^]*older than the board[^]*new picture/);
+  assert.throws(() => s.ask('Home', '--png', own), /older than the board/);
+  assert.deepEqual([s.questions(), fs.existsSync(path.join(s.dir, 'designs'))], [[], false]);
+  assert.ok(s.design('add', 'Home').design.snapshot, 'add stays as it is');
+  at(own, 1001);
+  assert.ok(s.ask('Home', '--png', own).picture, 'one from the same moment is fine');
+  fs.rmSync(shot);
+  assert.equal(s.ask('Home').picture, null, 'and a board without a picture is asked about as before');
+});
+
+// ---- What counts as the person's own yes ----
+
+const ASKED = [{ seq: 2, kind: 'decision', decision: { kind: 'ask', what: 'the button?', default: 'no', design: { board: 'Home.dc.html', canvas: '/c' } } }, { seq: 3, kind: 'decision', decision: { kind: 'ask', what: 'more?', default: 'no', adds: 'x' } }];
+/** What the last of these posts by the person says to question #2 (or `to`): true, false, or the refusal. */
+const answer = (texts, to = 2) => {
+  const posts = [...ASKED, ...texts.map((text, i) => ({ seq: 10 + i, as_person: true, text }))];
+  try { return answeredQuestion({ answers: to, person_post: 9 + texts.length }, posts).approved; } catch (e) { return e.message; }
+};
+
+test('yes: a line that holds nothing but names and answers counts, each answer for its own question', () => {
+  for (const text of ['@all #2 yes', '@all #2 yes #3 yes', '#2 yes', '#2: Yes.', '#2, yes', '#2 YES', '#2 yes,', '#2 ja!', '@coordinator @build: #2 yes.', '#2 no. #3 yes', '#3 no #2 yes', '#3 nej, #2: ja', 'nice work\n#2 yes', '#2 yes\nbut make the button blue first', '#2 yes,\nbut make the button blue first', '  #2 yes.  \r\nthanks', '@all #2 yes @build']) {
+    assert.equal(answer([text]), !text.startsWith('#2 no'), text);
+  }
+  for (const [text, three] of [['@all #2 yes #3 yes', true], ['#2 no. #3 yes', true], ['#3 no #2 yes', false]]) assert.equal(answer([text], 3), three, text);
+  // The person's own lines, with their numbers.
+  const says = (n, text) => answeredQuestion({ answers: n, person_post: 2000 }, [{ ...ASKED[0], seq: n }, { seq: 2000, as_person: true, text }]).approved;
+  for (const [n, text] of [[265, '@all #265 yes'], [483, '@all #483 yes #507 yes'], [507, '@all #483 yes #507 yes'], [925, '@all #925 yes']]) assert.equal(says(n, text), true, text);
+  assert.throws(() => says(214, '@all #214 recommended'), /does not answer it/);
+});
+
+const UNCLEAR = ['I will not say #2 yes until the button is blue', '#2 yes if it is blue', '#2 yes, but', '#2 yes, but make the button blue first', '#2 yes and #3 no', '#2 yes?', 'not #2 yes', '> #2 yes', '"#2 yes"', '#2 yes or #3 no', '#2 yes\nI said #2 yes, but only the blue one', '#2 yes\n#2 no', '#2 yes #2 no', '#2\nyes', '#2 yesno'];
+test('yes: with any other word on the line it is unclear, and the refusal says what to ask for', () => {
+  for (const text of UNCLEAR) assert.match(String(answer([text])), /does not answer it[^]*"#2 yes" or "#2 no" on a line of its own/, text);
+});
+
+test('yes: a no is read as widely as before, and a later mention of a yes makes an earlier one unclear', () => {
+  for (const text of ['#2 no', '#2 no, not yet', 'I think #2 no', '#2 nej, vänta']) assert.equal(answer([text]), false, text);
+  for (const [later, what] of [['#2 no, not yet', /latest answer to #2 is #11: use that one/], ['I will not say #2 yes until the button is blue', /latest answer to #2 is #11, and it is unclear: ask them to write "#2 yes"/]]) {
+    const posts = [...ASKED, { seq: 10, as_person: true, text: '#2 yes' }, { seq: 11, as_person: true, text: later }];
+    assert.throws(() => answeredQuestion({ answers: 2, person_post: 10 }, posts), what, later);
+  }
+  assert.equal(answer(['I will not say #2 yes yet', '#2 yes']), true, 'and a clear one after that counts');
+});
+
+test('yes: a line that switches somebody says nothing about a question', () => {
+  const line = '@coordinator\nswitch @build: anyone. Why: "same as #2 yes"';
+  assert.match(String(answer([line])), /does not answer it/);
+  assert.equal(answer([`${line}\n#2 yes`]), true);
+  const posts = [...ASKED, { seq: 10, as_person: true, text: '#2 yes' }, { seq: 11, as_person: true, text: line.replace('yes', 'no') }];
+  assert.equal(answeredQuestion({ answers: 2, person_post: 10 }, posts).approved, true, 'nor is it a later answer');
+});
+
+test('yes: the question says that it has to stand on a line of its own', async () => {
+  const s = await drawn();
+  const { question } = s.ask();
+  assert.match(s.posts().find((p) => p.seq === question).text, new RegExp(`write "#${question} yes" or "#${question} no" on a line of its own in the Quest panel`));
+  const n = await s.says(`I will not say #${question} yes until the button is blue`);
+  assert.throws(() => s.add(n), /does not answer it/);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', answers: question, person_post: n, what: 'it is drawn blue' }), /does not answer it/);
+  assert.deepEqual(s.saved(), []);
+});
+
+test('yes: an answer that is not clear does not vanish: the coordinator hears it at once, once for each post, with the text and how a clear one looks', async () => {
+  const s = await drawn();
+  await s.call('swarm_add', { name: 'read', role: 'researcher', workspace: 'reviewer', provider: 'claude', model: 'sonnet', effort: 'low', brief: 'read', task: 't' });
+  const { question } = s.ask();
+  const told = () => s.posts().filter((p) => /is not clear/.test(p.text));
+  const heard = (name) => s.sent(name).split('is not clear').length - 1;
+  const n = await s.says(`#${question} yes, but make the button blue first`);
+  assert.equal(told().length, 1);
+  assert.match(told()[0].text, new RegExp(`answer to #${question} in #${n} is not clear[^]*"#${question} yes, but make the button blue first"[^]*"#${question} yes" or "#${question} no" on a line of its own`));
+  assert.deepEqual([told()[0].to, told()[0].as_person], [[], undefined]);
+  assert.equal(heard('coordinator'), 1);
+  // Written to everybody: only the coordinator hears that, and everybody the words.
+  await s.make('t77').personPost(s.id, `@all I will not say #${question} yes yet`, { terminal: 't77' });
+  assert.deepEqual([heard('coordinator'), heard('read')], [2, 0]);
+  assert.match(s.sent('read'), /I will not say/);
+  // Also during a pause, as what the person writes gets through.
+  await s.make('t77').pause(s.id, { terminal: 't77' });
+  await s.says(`#${question} yes?`);
+  assert.equal(heard('coordinator'), 3);
+  await s.make('t77').pause(s.id, { terminal: 't77', resume: true });
+  for (const text of [`@all #${question} recommended`, `#${question} no, not yet`, '#999 yes, but', `#${question} yes`]) await s.says(text);
+  assert.equal(told().length, 3, 'text, a no, a question nobody asked and a clear yes');
+  assert.equal(s.add(s.posts().findLast((p) => p.as_person).seq).design.personPost > 0, true);
+  await s.says(`#${question} yes, but`);
+  assert.equal(told().length, 3, 'and one that is answered already');
 });

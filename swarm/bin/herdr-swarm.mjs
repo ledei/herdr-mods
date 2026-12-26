@@ -62,7 +62,7 @@ import {
 } from '../lib/store.mjs';
 import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn, withLine } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
-import { besideSwitches, answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
+import { besideSwitches, unclearAnswer, answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
@@ -1268,7 +1268,9 @@ export function createServer({
     const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
     const state = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
     const model = state?.model?.id;
-    return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
+    // The host keeps the jobs that ended in the list while others run.
+    const jobs = (Array.isArray(state?.tasks) ? state.tasks : []).filter((x) => !['done', 'failed'].includes(x?.status)).map((x) => String(x?.label ?? '').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').replace(/"/g, "'").trim().slice(0, 80) || 'a job without a name');
+    return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null, jobs };
   }
 
   /** Sets a chat's effort and reads it back. Throws when the chat does not take it. "none" sets nothing: then the model may not have any level. */
@@ -1798,6 +1800,7 @@ export function createServer({
     const { me, unknown } = once.caller ??= callerIn(swarmId, { always: Boolean(about) }); // asks ps
     let last = null; // for the coordinator, when an answer wakes it: what this one means
     let quiet = false;
+    let unclear = null; // for the coordinator: the person mentioned a yes that is none
     let saved = []; // who has it in `waiting` already
     const [seat] = once.seat ??= [(member || brought || args.findings !== undefined) && newRules(plan) && (me || unknown) ? (me ? seatIn(swarmId, me) : null) : from];
     const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commits, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
@@ -1907,6 +1910,8 @@ export function createServer({
         writeLists(appHome, swarmId, recorded.lists);
       }
       if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
+      unclear = person ? unclearAnswer(entry, readPosts(appHome, swarmId)) : null;
+      if (unclear) appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [], text: unclear, channel: 'system', kind: 'system' });
       // Queued in the same step as the post is saved: a process that dies before it has sent anything loses nothing.
       if (!quiet) saved = queueWithPost(swarmId, plan, entry, last);
       markRead(swarmId, from, entry.seq, membersData);
@@ -1918,7 +1923,7 @@ export function createServer({
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
-    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null, saved });
+    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: unclear ?? last, moreTo: unclear && 'coordinator', only: entry.held ? ['coordinator'] : null, saved });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
@@ -2114,9 +2119,12 @@ export function createServer({
   /** What waits for a turn to end: what an agent writes in the open chat. The person, the engine and a brief are sent at once. */
   const waitable = (plan, members, entry) => openChat(plan) && !entry.as_person && entry.kind !== 'brief' && entry.channel !== 'brief' && (entry.from === 'coordinator' || Boolean(members[entry.from]));
 
-  const enqueue = (id, seq, names, more) => names.length && updateRun(appHome, id, (run) => {
-    for (const to of names) if (!run.waiting.some((w) => w.seq === seq && w.to === to)) run.waiting.push({ seq, to, ...(more ? { more } : {}) });
+  const enqueue = (id, seq, names, more, { atOnce = false } = {}) => names.length && updateRun(appHome, id, (run) => {
+    for (const to of names) if (!run.waiting.some((w) => w.seq === seq && w.to === to)) run.waiting.push({ seq, to, ...(more ? { more } : {}), ...(atOnce ? { atOnce } : {}) });
   });
+
+  /** Whether this agent's chat is being switched right now: it refuses what is typed then, so that waits in the queue. */
+  const inSwitch = (id, name) => newChat(readPlan(appHome, id)) && claimHolds(switchesOf(readRun(appHome, id)).waiting.find((w) => w.name === name)?.claim);
 
   /**
    * Puts whom `entry` is to reach into `waiting`, under the lock that saved it, and returns their names. Not one without a
@@ -2195,9 +2203,9 @@ export function createServer({
         if (pause && sq.holdsWake(pause, agents, { to })) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
-        // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, and its chat took it in time.
+        // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, no job of its own is waited for, and its chat took it in time.
         const first = switches.find((w) => w.name === to);
-        const can = () => !['working', 'starting'].includes(status) && !first.told && !(now() - first.tried > HOLD_MS) && !(pause && sq.pausedBy(pause, agents.find((a) => a.name === to)?.quest ?? null));
+        const can = () => !['working', 'starting'].includes(status) && !first.told && !first.job && !(now() - first.tried > HOLD_MS) && !(pause && sq.pausedBy(pause, agents.find((a) => a.name === to)?.quest ?? null));
         if (first && (claimHolds(first.claim) || can())) continue;
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
         const there = chatIdentity({ terminal, live });
@@ -2395,6 +2403,7 @@ export function createServer({
     const known = Object.keys(live).length > 0;
     const status = live[terminal]?.status;
     if (known && !isLiveTerm(live[terminal])) return `waits: the terminal of @${target} is gone, and it gets this when it is back`;
+    if (inSwitch(id, target)) return `waits: @${target} is being switched to another model now, and it gets this right after`;
     if (unseenBy(target, entry, members, readPosts(appHome, id))) return `waits until @${target} has answered`;
     if (waiting.some((w) => w.to === target && w.claim)) return `waits: a post is being sent to @${target} now, and this goes after it`;
     if (status === 'blocked') return `waits until the dialog in the terminal of @${target} is closed`;
@@ -2402,8 +2411,8 @@ export function createServer({
     return `waits: it could not be typed to @${target}, and is tried again`;
   }
 
-  /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
-  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null, saved = [] } = {}) {
+  /** Wakes everyone a saved post reaches (`only`: just these of them), with `more` under it (`moreTo`: for this one alone); without `wake` they find it on the board. */
+  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null, moreTo = null, saved = [] } = {}) {
     const { from } = entry;
     const targets = [...new Set(only ?? [...entry.to, ...(entry.also ?? [])])].filter((target) => target !== from);
     if (!wake) {
@@ -2413,6 +2422,7 @@ export function createServer({
     const full = more ? { ...entry, text: `${entry.text}\n\n${more}` } : entry;
     const waits = waitable(readPlan(appHome, swarmId), membersData.members ?? {}, entry);
     const queued = [];
+    const late = []; // those of them who would hear it at once, were they not being switched
     const delivered = [];
     const skipped = [];
     const terminals = targets.length ? await listHcTerminals() : [];
@@ -2433,11 +2443,13 @@ export function createServer({
         continue;
       }
       await firstWake(swarmId, target, rec);
-      if (waits || saved.includes(target)) {
+      const direct = !waits && !saved.includes(target);
+      if (!direct || inSwitch(swarmId, target)) {
+        if (direct) late.push(target);
         queued.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
         continue;
       }
-      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, full, target)], { timeout: 10000, allowFail: true });
+      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, moreTo && target !== moreTo ? entry : full, target)], { timeout: 10000, allowFail: true });
       if (r.code === 0) {
         delivered.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
       } else {
@@ -2445,7 +2457,8 @@ export function createServer({
       }
     }
 
-    enqueue(swarmId, entry.seq, queued.map((d) => d.target).filter((name) => !saved.includes(name)), more); // else it may be sent by now
+    enqueue(swarmId, entry.seq, queued.map((d) => d.target).filter((name) => !saved.includes(name) && !late.includes(name)), more); // else it may be sent by now
+    enqueue(swarmId, entry.seq, late, moreTo ? null : more, { atOnce: true }); // the coordinator is never switched
     await handOver(swarmId); // also what others have waiting and no tool process of their own hands over
     if (queued.length) {
       const left = readRun(appHome, swarmId).waiting;
@@ -3873,7 +3886,9 @@ export function createServer({
    */
   function putInLine(id, name, has) {
     const line = owedSwitch(id, name, has);
-    if (!line && !switchesOf(readRun(appHome, id)).waiting.some((w) => w.name === name)) return;
+    const waits = switchesOf(readRun(appHome, id)).waiting.find((w) => w.name === name);
+    if (!line && !waits) return;
+    if (line && waits?.post === line.post && claimHolds(waits.claim)) return; // it is getting that model right now
     updateRun(appHome, id, (r) => {
       const s = r.switches = switchesOf(r);
       s.waiting = s.waiting.filter((w) => w.name !== name);
@@ -3928,17 +3943,28 @@ export function createServer({
     for (const no of ['only_provider', 'abort']) if (args[no]) throw new Error(`Leave ${no} out with person_post: the agent they named switches when its turn ends.`);
     requireCoordinator(id, 'A switch the person asked for', 'ask @coordinator on the board instead.');
     const saved = withSwarmLock(appHome, id, () => {
+      const posts = readPosts(appHome, id);
+      const wordIn = (before, agents) => personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
+      // The person sees why their change was refused, once. What the coordinator can do right by itself is only its own answer.
+      const tell = ({ to, post }, reason) => {
+        const text = `@${name} was not switched to ${shown(to)}, which the person chose in #${post}: ${reason.replace(/\.$/, '')}. Nothing was changed, and #${post} can still be used.`;
+        if (!posts.some((p) => p.kind === 'system' && p.text === text)) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text, channel: 'system', kind: 'system' });
+      };
       let draft;
-      try { draft = draftOf(id, loadGatePlan(id).plan); } catch (e) { throw new Error(`@${name} was not switched: ${e.message} #${args.person_post} can still be used.`); }
+      try { draft = draftOf(id, loadGatePlan(id).plan); } catch (e) {
+        const { plan } = loadGatePlan(id);
+        const before = switchesFor(plan);
+        tell(wordIn(before, linesNow(plan.agents ?? {}, before)), e.message);
+        throw new Error(`@${name} was not switched: ${e.message} #${args.person_post} can still be used.`);
+      }
       const { plan } = draft;
       const { members } = readMembers(appHome, id);
-      const posts = readPosts(appHome, id);
       const lists = readLists(appHome, id, plan);
       const before = switchesFor(plan);
       const agents = linesNow(plan.agents ?? {}, before);
-      const word = personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
+      const word = wordIn(before, agents);
       const { line, to, post, why, anyone } = word;
-      const not = (reason) => { throw new Error(`@${name} was not switched: ${reason}. Nothing was changed, and #${post} can still be used.`); };
+      const not = (reason, { pick = false } = {}) => { if (!(pick && anyone)) tell(word, reason); throw new Error(`@${name} was not switched: ${reason}. Nothing was changed, and #${post} can still be used.`); };
       const there = Object.entries(members).filter(([n, m]) => m.status !== 'killed' && lineIn(agents, n) === line);
       if (!Object.hasOwn(agents, line) && !there.length) not('nobody in this quest has that name');
       const role = agents[line]?.role ?? there[0]?.[1].role;
@@ -3947,11 +3973,11 @@ export function createServer({
       const over = lineOver(plan, lists, line, role);
       if (!running.length && (over || (over === null && finished.length))) not(finished[0]?.reason ?? 'its steps are finished');
       const stop = quotaStop(plan)(to.provider, to.model);
-      if (stop) not(stop.text);
+      if (stop) not(stop.text, { pick: true });
       const changed = { ...plan, agents: { ...agents, [line]: { role, ...agents[line], ...to } } };
       for (const [n, m] of running.length ? running : [[line, { role }]]) {
         const clash = rivalClash(changed, members, { ...m, name: n, role: m.role, provider: to.provider, model: to.model === 'default' ? null : to.model }, { approved: !beforeApproval(plan) || Boolean(draft.now) });
-        if (clash) not(clash);
+        if (clash) not(clash, { pick: true });
       }
       const inPlan = draft.now && plan.agents?.[line];
       const reason = `${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${why ? `: ${why}` : ''}`;
@@ -3969,6 +3995,7 @@ export function createServer({
       });
       // An older failure was about the model it had.
       if (plan.agentFailures?.[line]) updatePlan(appHome, id, (p) => { delete p.agentFailures[line]; });
+      for (const { name: n, reason } of finished) tellNotSwitched(id, { name: n, reason, w: { to, post, line } });
       if (anyone) postDecision(id, { kind: 'made', what: `@${line} runs with ${shown(to)}`, why: String(args.reason ?? '').trim() || why || 'you let the coordinator pick', evidence: `#${post}, where you left the choice to the coordinator`, undo: 'choose again in the Quest panel' });
       const warning = sameModelNote(plan, line, to);
       // Nobody is at work for it, so no other post would say it.
@@ -3988,7 +4015,7 @@ export function createServer({
       ...(saved.plan ? { plan: saved.plan } : {}),
       note: saved.names.length ? `Whoever starts for @${saved.line} from now on gets ${shown(saved.to)} too.` : `@${saved.line} is not at work now. It starts with ${shown(saved.to)}, and a second one too.`,
       switched: went.filter((w) => w.switched).map(({ switched }) => switched),
-      waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: 'it is saved, and it switches when its turn ends' })),
+      waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: left.find((w) => w.name === n).job ? 'a job it started still runs, and a switch to another maker would end it. It is saved, and it switches when the job has ended' : 'it is saved, and it switches when its turn ends' })),
       skipped: [...saved.finished, ...went.filter((w) => w.reason).map(({ name: n, reason }) => ({ name: n, reason }))],
     };
   }
@@ -4023,7 +4050,7 @@ export function createServer({
         const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
         if (paused && !atOnce) return true;
         const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
-        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; return true; }
+        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; delete w.job; return true; }
         w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
         if (w.askAt > now() && !atOnce) return true;
         const finished = finishedWhy(w.name, m, posts, lists, plan);
@@ -4064,7 +4091,7 @@ export function createServer({
         if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is);
         else {
           delete is.claim;
-          if (is.post === w.post) is.askAt = now() + ASK_AGAIN_MS;
+          if (is.post === w.post) Object.assign(is, { askAt: now() + ASK_AGAIN_MS, job: w.job, jobTold: w.jobTold });
         }
       });
     } catch {} // the quest was removed meanwhile
@@ -4072,10 +4099,12 @@ export function createServer({
 
   const tellNotSwitched = (id, { name, reason, w }) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${name} was not switched to ${shown(w.to)}, which the person chose in #${w.post}: ${reason.replace(/\.$/, '')}. Whoever starts for @${w.line} from now on gets it.`, channel: 'system', kind: 'system' });
 
+  const jobText = (name, { to, post }, jobs) => `@${name} waits with the switch to ${shown(to)}, which the person chose in #${post}: a job it started still runs (${jobs.slice(0, 3).map((j) => `"${j}"`).join(', ')}${jobs.length > 3 ? ` and ${jobs.length - 3} more` : ''}), and a switch to another maker would end it. It is switched when the job has ended. To have it sooner, ask @${name} to stop the job.`;
+
   /** Whether the id a chat gives is the model that was asked for: "opus" is "claude-opus-5-6" there. null when one of them does not say. */
   const isModel = (asked, runs) => (!runs || asked === 'default' ? null : asked.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).every((word) => runs.toLowerCase().split(/[^a-z0-9]+/).includes(word)));
 
-  /** One claimed switch: { name, switched } or { name, reason }, null when the chat turned out to be at work, so that it waits on. */
+  /** One claimed switch: { name, switched } or { name, reason }, null when the chat turned out to be at work, or a job it started still runs, so that it waits on. */
   async function carryOne(id, { w, m, terminal, paused, hc }) {
     const { name, to, post } = w;
     const refused = (reason) => {
@@ -4088,6 +4117,13 @@ export function createServer({
     // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
     const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
     const same = (before.provider ?? m.provider) === to.provider;
+    // Another maker is another program, and what the old one started ends with it. One that said so and now gives no answer may still have it.
+    if (!same && (before.jobs.length || (!before.provider && now() - w.job < HOLD_MS))) {
+      if (!w.jobTold) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: jobText(name, w, before.jobs), channel: 'system', kind: 'system' });
+      Object.assign(w, { jobTold: true, ...(before.jobs.length ? { job: now() } : {}) });
+      return null;
+    }
+    delete w.job;
     const itHas = (runs) => runs.provider === to.provider && (isModel(to.model, runs.model) ?? !same);
     // It goes on by itself only when it had stopped at its limit: one that rests has said what it had to say.
     const goesOn = !paused && ((itHas(before) ? null : w.goOn) ?? Boolean(seen?.rateLimit));
@@ -4228,7 +4264,7 @@ export function createServer({
         continue;
       }
       if (chosen && !quotaStop(plan)(chosen.to.provider, chosen.to.model)) {
-        skipped.push({ name: wName, reason: `the person chose ${shown(chosen.to)} for it in #${chosen.post}, and it gets that when its turn ends` });
+        skipped.push({ name: wName, reason: `the person chose ${shown(chosen.to)} for it in #${chosen.post}, and it gets that when ${chosen.job ? 'the job it started has ended' : 'its turn ends'}` });
         continue;
       }
       const prevProvider = m.provider;
@@ -5685,7 +5721,9 @@ export function createServer({
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
     withSwarmLock(appHome, id, () => putInLine(id, name, member.choice));
     await carrySwitches(id, { only: [name] }); // before its brief. One that cannot be switched works on as it is, and the board says why
-    await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.`)], { timeout: 10000 });
+    const where = `Work where you did before (${member.cwd}). End with kind="done" as in your first brief.`;
+    if (inSwitch(id, name)) enqueue(id, entry.seq, [name], where);
+    else await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\n${where}`)], { timeout: 10000 });
     withSwarmLock(appHome, id, () => {
       const is = readMembers(appHome, id)?.members?.[name];
       if (!whoIs(is) || !sameAgent(member, is)) return;
@@ -6145,7 +6183,7 @@ export function createServer({
           testers: tests ? Object.keys(tests).filter((n) => tests[n].includes(s.id)) : inLane(s),
         })),
         lines: Object.fromEntries(Object.entries(agents).map(([n, { role, provider, model, effort, post, why, anyone }]) => [n, { role, provider, model, effort, by: !post ? 'plan' : anyone ? 'coordinator' : 'person', ...(post ? { post } : {}), ...(post && why ? { why } : {}) }])),
-        waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : 'turn' })),
+        waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told, job }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : job ? 'job' : 'turn' })),
         designReady: designAsked(id, saved),
       };
     } catch (e) { return { error: e.message }; }

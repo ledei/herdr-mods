@@ -46,7 +46,7 @@ function newestShot(root, name) {
 
 const shaOf = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
-/** The board as it is now, with its picture: { root, name, base, sha, source }. `source` is the bytes of `png`, else of the newest shot, or null. */
+/** The board as it is now, with its picture: { root, name, base, sha, source, old }. `source` is the bytes of `png`, else of the newest shot, or null; `old` says that the board was changed after it. */
 function boardNow({ canvas, board, png }) {
   const root = canvasRoot(canvas);
   const name = String(board ?? '').replace(/\.dc\.html$/, '');
@@ -57,15 +57,17 @@ function boardNow({ canvas, board, png }) {
   const base = slugOf(name);
   if (!base) throw new Error(`board "${board}" is not a board name`);
   let source = null;
+  let shot = png;
   if (png) {
     if (!fs.existsSync(png)) throw new Error(`png "${png}" does not exist`);
     source = readPng(png, { follow: true });
     if (!source) throw new Error(`png "${png}" is not a PNG image (a .png file that starts with the PNG signature)`);
   } else {
-    const shot = newestShot(root, name);
+    shot = newestShot(root, name);
     source = shot && readPng(shot, { follow: false }); // the canvas is agent-writable: a link or a non-PNG shot is skipped
   }
-  return { root, name, base, sha, source };
+  const changed = (f) => fs.statSync(f).mtimeMs;
+  return { root, name, base, sha, source, old: Boolean(source) && changed(shot) < changed(boardFile) };
 }
 
 /** Writes a picture into the quest's designs folder and returns its path from the quest folder. */
@@ -80,7 +82,8 @@ function savePicture(dir, name, source) {
 
 /** A board the person is asked about: { title, canvas, board, sha, picture, pictureSha }, with a picture of its own that nothing later changes. Saves no design. */
 export function freezeDesign(dir, { canvas, board, title, png }) {
-  const { root, name, base, sha, source } = boardNow({ canvas, board, png });
+  const { root, name, base, sha, source, old } = boardNow({ canvas, board, png });
+  if (old) throw new Error(`Not asked: the picture of "${name}" is older than the board, so the person would see something else than what they approve. Take a new picture of the board, then ask again.`);
   const pictureSha = source && shaOf(source);
   return {
     title: oneLine(title) || name, canvas: root, board: `${name}.dc.html`, sha,

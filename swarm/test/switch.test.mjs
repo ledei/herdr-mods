@@ -9,7 +9,7 @@ import { BIN, GROWN, planText, running, setup, standIns, THREE_STEPS, TWO, until
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { changedLines } from '../lib/plan-versions.mjs';
-import { updateRun } from '../lib/store.mjs';
+import { swarmPaths, updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
 
@@ -1189,4 +1189,272 @@ test('switch: the board says that somebody starts with the new line only when no
   await s.add('build');
   await s.switch('build', 'claude', 'haiku', 'medium');
   assert.equal(s.posts().filter((p) => /starts with/.test(p.text)).length, 0);
+});
+
+// ---- A job the agent started: a switch to another maker would end it ----
+
+const JOB = { id: 'b1', label: 'the "long"\n\u202etest run', kind: 'shell', status: 'running', startedAt: 1 };
+/** A quest whose stand-in chats also say which jobs run: s.jobs(name, [task]), and s.jobs(name, null) for a chat that does not answer. */
+async function working(plan, opts) {
+  const s = await quest(plan, opts);
+  const plain = s.hooks['host inspect'];
+  const of = {};
+  s.jobs = (name, tasks) => { of[s.members()[name].chatId] = tasks; };
+  s.hooks['host inspect'] = (args) => {
+    const tasks = of[args[args.indexOf('--chat') + 1]];
+    if (tasks === null) return { code: 1, stdout: '', stderr: 'timed out' };
+    const { state } = JSON.parse(plain(args).stdout);
+    return said({ state: { ...state, tasks: state.provider === 'claude' ? tasks ?? [] : [] } });
+  };
+  s.soon = () => updateRun(s.appHome, s.id, (r) => { for (const w of r.switches.waiting) delete w.askAt; }); // the time until it is asked again has passed
+  s.lines = () => s.posts().filter((p) => /a job it started still runs/.test(p.text));
+  await s.add('build');
+  return s;
+}
+
+test('job: one at rest whose own job still runs is not switched to another maker before the job has ended, however long that takes', async () => {
+  let at = Date.now();
+  const s = await working({}, { now: () => at });
+  s.jobs('build', [{ ...JOB, id: 'b0', status: 'done' }, JOB]);
+  const r = await s.switch('build', 'codex', 'default', 'default');
+  assert.deepEqual([r.switched, r.skipped, s.ops], [[], [], []]);
+  assert.match(r.waits[0].reason, /a job it started still runs/);
+  assert.equal((await planNow(s)).waiting[0].reason, 'job');
+  for (let i = 0; i < 4; i++) { at += 60 * 60_000; await s.tick(); }
+  assert.equal(s.ops.length, 0);
+  assert.equal(s.lines().length, 1, 'told once');
+  assert.match(s.lines()[0].text, new RegExp(`^@build [^\\n]*codex default default[^\\n]*#${r.person_post}[^\\n]*"the 'long' test run"[^\\n]*$`));
+  s.jobs('build', [{ ...JOB, status: 'failed' }]);
+  at += 60_000;
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+  assert.equal(s.run().switches.waiting.length, 0);
+});
+
+test('job: one that was at work when the person chose waits for its job too, and that is told once, also when it works again in between', async () => {
+  const s = await working();
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  s.jobs('build', [JOB]);
+  assert.equal(s.lines().length, 0);
+  s.busy('build', false);
+  await s.tick();
+  assert.deepEqual([s.ops.length, s.lines().length, (await planNow(s)).waiting[0].reason], [0, 1, 'job']);
+  s.busy('build');
+  await s.tick();
+  assert.equal((await planNow(s)).waiting[0].reason, 'turn');
+  s.busy('build', false);
+  await s.make('t1').tick();
+  assert.deepEqual([s.ops.length, s.lines().length], [0, 1]);
+  s.jobs('build', []);
+  s.soon();
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+});
+
+test('job: the board names three of the jobs, and says how many more there are', async () => {
+  for (const [n, said] of [[3, /\("job 1", "job 2", "job 3"\)/], [5, /\("job 1", "job 2", "job 3" and 2 more\)/]]) {
+    const s = await working();
+    s.jobs('build', Array.from({ length: n }, (_, i) => ({ ...JOB, id: `b${i}`, label: `job ${i + 1}` })));
+    await s.switch('build', 'codex', 'default', 'default');
+    assert.match(s.lines()[0].text, said);
+    const { skipped } = await s.call('swarm_switch', { name: 'build', provider: 'agy', reason: 'quota' });
+    assert.match(skipped[0].reason, /it gets that when the job it started has ended/);
+  }
+});
+
+test('job: within the same maker it is switched at once, as the job goes on', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  const r = await s.switch('build', 'claude', 'sonnet', 'low');
+  assert.equal(r.switched.length, 1);
+  assert.equal(s.lines().length, 0);
+});
+
+test('job: posts to the agent are not held up by the wait', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  await s.switch('build', 'codex', 'default', 'default');
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'look at this next' });
+  assert.match(s.sent('build'), /look at this next/);
+  assert.equal(s.ops.length, 0);
+});
+
+test('job: a chat that does not answer is switched as before, and one that just said that a job runs is asked again first', async () => {
+  let at = Date.now();
+  const s = await working({}, { now: () => at });
+  s.jobs('build', null);
+  const op = s.hooks['host op'];
+  s.hooks['host op'] = (args) => { s.jobs('build', []); return op(args); };
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+
+  const t = await working({}, { now: () => at });
+  t.jobs('build', [JOB]);
+  await t.switch('build', 'codex', 'default', 'default');
+  t.jobs('build', null);
+  at += 60_000;
+  await t.tick();
+  assert.equal(t.ops.length, 0, 'one look without an answer does not say that the job is over');
+  at += 3 * 60_000;
+  await t.tick();
+  assert.equal(t.ops.length, 1, 'a chat that hangs can still be switched');
+});
+
+test('job: the coordinator\'s own switch goes on as before', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  const r = await s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'quota' });
+  assert.equal(r.switched.length, 1);
+});
+
+// ---- A change that is refused at once ----
+
+test('refused: a change that cannot be done is on the board with its reason, once, also when the coordinator tries it again', async () => {
+  const s = await quest();
+  await s.add('read', { workspace: 'reviewer' });
+  await s.post('read', 'I read it all');
+  const word = await s.choose('read', 'claude', 'haiku', 'medium');
+  const lines = () => s.posts().filter((p) => /^@read was not switched/.test(p.text));
+  for (let i = 0; i < 2; i++) await assert.rejects(s.call('swarm_switch', word), /finished/);
+  assert.equal(lines().length, 1);
+  assert.match(lines()[0].text, new RegExp(`^@read was not switched to claude haiku medium, which the person chose in #${word.person_post}: it said in #\\d+ that it is finished\\. Nothing was changed`));
+  assert.deepEqual([lines()[0].from, lines()[0].to, lines()[0].kind], ['coordinator', [], 'system']);
+  // A second one of the name is at work: that one is switched, and the board still says why the first is not.
+  await s.add('read-2', { workspace: 'reviewer' });
+  const r = await s.call('swarm_switch', word);
+  assert.deepEqual([r.switched.map((x) => x.name), r.skipped.map((x) => x.name)], [['read-2'], ['read']]);
+  assert.match(lines().at(-1).text, /finished\. Whoever starts for @read from now on gets it\.$/);
+  await assert.rejects(s.switch('nobody', 'claude', 'opus', 'high'), /nobody in this quest/);
+  assert.match(s.posts().at(-1).text, /^@nobody was not switched to claude opus high[^]*nobody in this quest has that name/);
+});
+
+test('refused: a model without quota is on the board, and not when the coordinator picked it itself', async () => {
+  const at = Date.now();
+  const s = await quest({}, { now: () => at });
+  await s.add('build');
+  fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': { codex: { installed: true, report: { status: 'ok', observedAt: at / 1000, windows: [{ id: 'week', short: 'w', long: 'week', percent: 100, resetsAt: at / 1000 + 86400 }] } } } }));
+  const last = () => s.posts().at(-1).text;
+  await assert.rejects(s.switch('build', 'codex', 'default', 'default'), /used up/);
+  assert.match(last(), /^@build was not switched to codex default default[^]*used up/);
+  const person_post = await s.say({ agent: 'build', maker: 'anyone' });
+  await assert.rejects(s.call('swarm_switch', { name: 'build', provider: 'codex', model: 'default', effort: 'default', person_post }), /used up/);
+  assert.match(last(), /switch @build: anyone/, 'it can pick another one');
+});
+
+test('refused: a call of the coordinator that is wrong is not on the board', async () => {
+  const s = await quest();
+  await s.add('build');
+  const old = await s.choose('build', 'claude', 'haiku', 'medium');
+  const word = await s.choose('build', 'codex', 'default', 'default');
+  const posts = s.posts().length;
+  await assert.rejects(s.call('swarm_switch', old), /newest message/);
+  await assert.rejects(s.call('swarm_switch', { ...word, model: 'gpt' }), /exactly what the person chose/);
+  await assert.rejects(s.call('swarm_switch', { ...word, person_post: 1 }), /not a post by the person/);
+  assert.equal(s.posts().length, posts);
+});
+
+test('refused: a plan file that is gone is on the board, and not for a call that is wrong', async () => {
+  const s = chats(await setup({}).start());
+  fs.rmSync(s.planFile);
+  const word = await s.choose('build', 'codex', 'gpt', 'high');
+  const posts = s.posts().length;
+  await assert.rejects(s.call('swarm_switch', { ...word, effort: 'low' }), /exactly what the person chose/);
+  assert.equal(s.posts().length, posts);
+  await assert.rejects(s.call('swarm_switch', word), /plan file[^]*can still be used/i);
+  assert.match(s.posts().at(-1).text, /^@build was not switched to codex gpt high[^]*plan file/i);
+});
+
+// ---- What nothing noticed when it was taken out ----
+
+/** One look of this agent's own tool process, which can show whose it is: the chat's host is this test's process. */
+const ownLook = (s, name) => {
+  const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const { terminal, chatId } = s.members()[name];
+  fs.writeFileSync(path.join(dir, `${chatId}.json`), JSON.stringify({ chat: chatId, terminal, pid: process.pid, startedAt: 1 }));
+  return s.make(terminal, { hostCommandRe: /node/ }).tick();
+};
+
+test('switch: an agent\'s own tool process carries out the switch of another agent, and never its own', async () => {
+  const s = await quest();
+  for (const name of ['build', 'build-2']) { await s.add(name); s.busy(name); }
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).waits.length, 2);
+  for (const name of ['build', 'build-2']) s.busy(name, false);
+  await ownLook(s, 'build');
+  assert.deepEqual([s.runs('build'), s.runs('build-2')], ['claude opus high', 'codex default default']);
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+});
+
+/** A quest in which @build is being switched, and that takes `ms`: s.during(fn) runs meanwhile, with the clock that far on. */
+async function slowly(ms, during) {
+  let at = Date.now();
+  const s = await quest({}, { now: () => at });
+  await s.add('build');
+  await s.add('read', { workspace: 'reviewer' });
+  s.typed = (what) => s.sent('build').split(what).length - 1;
+  let ran = 0;
+  s.slow = async () => { if (!ran++) { at += ms; await during(s); } };
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+  assert.equal(ran, 1);
+  return s;
+}
+
+test('switch: a post to a chat that is being switched for more than two minutes is typed after that, once', async () => {
+  const s = await slowly(2.5 * 60_000, async (s) => {
+    await s.call('swarm_post', { from: 'read', to: ['build'], text: 'the file is b.js' }, 'read');
+    await s.make('t1').tick();
+    assert.equal(s.typed('the file is b.js'), 0, 'its chat takes nothing now');
+  });
+  await s.tick();
+  await s.tick();
+  assert.equal(s.typed('the file is b.js'), 1);
+});
+
+test('switch: what the person writes to a chat that is being switched is typed after that, once', async () => {
+  let said = null;
+  const s = await slowly(5000, async (s) => {
+    said = await s.make('t77').personPost(s.id, 'make it blue', { terminal: 't77', to: ['build'] });
+    assert.equal(s.typed('make it blue'), 0, 'its chat takes nothing now');
+  });
+  assert.match(said.delivered.find((d) => d.target === 'build').waits, /@build is being switched to another model/);
+  s.status('build', 'working');
+  fs.writeFileSync(path.join(swarmPaths(s.appHome, s.id).dir, 'alive-build.json'), JSON.stringify({ pid: process.pid, at: Date.now() + 5000 })); // its tool process is there, and would hand over what may wait
+  await s.tick();
+  await s.tick();
+  assert.equal(s.typed('make it blue'), 1, 'also into a turn that runs, as always for the person');
+});
+
+test('switch: a quest from before the queue types a post at once, also during a switch, as nothing there would hand it over', async () => {
+  const s = await slowly(5000, async (s) => {
+    for (const file of ['plan.json', 'approved.json']) {
+      const at = path.join(swarmPaths(s.appHome, s.id).dir, file);
+      fs.writeFileSync(at, JSON.stringify({ ...JSON.parse(fs.readFileSync(at, 'utf8')), rules: 1 }));
+    }
+    await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'the file is b.js' });
+  });
+  assert.equal(s.typed('the file is b.js'), 1);
+});
+
+test('switch: a new brief for one that is being switched is typed after that, once', async () => {
+  const s = chats(await running());
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': 'a\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check', `NOT VERIFIED ${a.head()} step 1: it breaks`, { kind: 'review' });
+  const typed = () => s.sent('build').split('mend it').length - 1;
+  let ran = 0;
+  s.slow = async () => {
+    if (ran++) return;
+    await s.call('swarm_add', { name: 'build', brief: 'mend it', task: 't', step: '1', lane: 'builder' }, 'housec');
+    assert.equal(typed(), 0, 'its chat takes nothing now');
+  };
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+  assert.equal(ran, 1);
+  await s.tick();
+  await s.tick();
+  assert.equal(typed(), 1);
+  assert.match(s.sent('build'), /Work where you did before/);
 });
