@@ -3,10 +3,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { SOURCE, fake } from "./go/clock.mjs";
 import { NATIVE, browser, noChrome, serve, until } from "./newpill/shell.mjs";
 import { CHANGE, drawing } from "./board-send/drawing.mjs";
+import { herdr, mod, start } from "./board-send/herdr.mjs";
+import { noWindow, openWindow } from "./board-send/window.mjs";
 import { validateName } from "../../swarm/lib/store.mjs";
 import { LOOKS, check, createSends } from "../shell/board-send.js";
 
@@ -285,4 +288,88 @@ test("in the shell", { skip: noChrome, timeout: 180000 }, async (t) => {
     try { assert.match((await x.give(M)).why, /Herdr/); } finally { await v.ev(`window.webkit = window.__kit`); }
   });
   assert.deepEqual(await v.ev("__errs"), []);
+});
+
+test("the quest is the folder the canvas lies in, and only its own drawing folder counts", () => {
+  const root = "/h/data/herdr-swarm";
+  assert.equal(mod.questOf(`${root}/shop-6f00/drawing`, root), "shop-6f00");
+  for (const dir of [`${root}/shop-6f00`, `${root}/shop-6f00/designs`, `${root}/shop-6f00/drawing/more`, `${root}/drawing`, `${root}/archive/drawing`, `${root}/archive/shop-6f00/drawing`, `${root}/.removed-shop-6f00-7/drawing`, `${root}//drawing`, "/h/data/herdr-swarm-2/shop/drawing", "/elsewhere/shop-6f00/drawing", undefined]) assert.equal(mod.questOf(dir, root), null, dir);
+  assert.equal(mod.questOf("/shop/drawing", ""), null, "no such folder of quests");
+});
+
+/** The mod with a quest and its canvas in a made-up home, a window that only notes what it is told, and `ran`: the programs it asked for. */
+async function handover(t, { canvas = "data/herdr-swarm/shop-6f00/drawing", plan = "{}", open = async () => ({ code: 0, stdout: "", stderr: "" }) } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "atelier-home-")); // through a link on a Mac, as a person's may be
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, "data/herdr-swarm/shop-6f00"), { recursive: true });
+  fs.mkdirSync(path.join(home, canvas), { recursive: true });
+  if (plan !== null) fs.writeFileSync(path.join(home, "data/herdr-swarm/shop-6f00/plan.json"), plan);
+  const ran = [], told = [];
+  Object.assign(herdr, { home, shared: new Map([["panel.active", { atelier: { tab: "atelier:1" }, closed: [] }]]), layout: { id: "root", type: "row", children: [] } });
+  herdr.exec = async (cmd, args) => {
+    if (cmd.endsWith("/realpath")) { try { return { code: 0, stdout: `${fs.realpathSync(args[0])}\n`, stderr: "" }; } catch { return { code: 1, stdout: "", stderr: "no such folder" }; } }
+    if (cmd.endsWith("/bin/herdr-panel")) { ran.push(args); return open(); }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { view, cx } = start(t);
+  view.sock = { write: async (line) => { const m = JSON.parse(line); if (m.op === "jsAsync" && /__atelierSent/.test(m.code)) told.push({ tab: m.id, ...m.args }); }, close() {} };
+  view.q = Promise.resolve(); view.pending = 0; view.stopped = false;
+  Object.assign(view.getTab("atelier:1"), { created: true, canvas: { id: "c1", path: canvas, dir: fs.realpathSync(path.join(home, canvas)) } });
+  Object.assign(view.getTab("atelier:2"), { created: true, canvas: { id: "c2", path: "/x", dir: "/x" } });
+  const ref = crypto.randomUUID();
+  const send = (tab = "atelier:1", more = {}) => view.event({ op: "shell", id: tab, data: { type: "quest-send", ref, v: 3, changes: [CHANGE], at: 77, ...more } }, cx);
+  return { view, ran, told, send, ref, home, drawing: () => herdr.shared.get("swarm.drawing") ?? null };
+}
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("the mod hands the changes over with the quest's id, opens the Quest panel, and passes its answer to the page that asked", async (t) => {
+  const x = await handover(t);
+  x.send("atelier:1", { swarmId: "other", text: "hi" });
+  await until(() => x.ran.length, "the panel opens");
+  assert.deepEqual(x.ran, [["open", "quest", "--active"]]);
+  assert.deepEqual(x.drawing(), { ref: x.ref, swarmId: "shop-6f00", v: 3, changes: [CHANGE], at: 77 });
+  herdr.shared.set("swarm.drawingAck", { ref: "another", ok: true });
+  herdr.shared.set("panel.active", { atelier: { tab: "atelier:2" }, closed: [] }); // the person is on another tab by now
+  await later(150);
+  assert.deepEqual(x.told, []);
+  herdr.shared.set("swarm.drawingAck", { ref: x.ref, ok: true });
+  await until(() => x.told.length, "the answer");
+  await later(150);
+  assert.deepEqual(x.told, [{ tab: "atelier:1", ref: x.ref, ok: true, why: "" }], "once, and why is always there: a missing one fails in the page");
+});
+
+test("the panel's no goes to the page with its reason; a tab that is closed gets nothing", async (t) => {
+  const x = await handover(t);
+  x.send();
+  await until(() => x.ran.length, "the panel opens");
+  herdr.shared.set("swarm.drawingAck", { ref: x.ref, ok: "true", why: "Another quest is open" });
+  await until(() => x.told.length, "the answer");
+  assert.deepEqual(x.told, [{ tab: "atelier:1", ref: x.ref, ok: false, why: "Another quest is open" }]);
+  const next = crypto.randomUUID();
+  x.send("atelier:1", { ref: next });
+  await until(() => x.ran.length === 2, "the panel opens again");
+  x.view.tabs.delete("atelier:1");
+  herdr.shared.set("swarm.drawingAck", { ref: next, ok: true });
+  await later(150);
+  assert.equal(x.told.length, 1, "the window would give it to the page that shows now");
+});
+
+test("a canvas that is no open quest's drawing is refused with the reason, and the panel is not opened", async (t) => {
+  for (const [says, more] of [[/not a quest's drawing/, { canvas: "canvases/shop" }], [/not a quest's drawing/, { canvas: "data/herdr-swarm/archive/shop-6f00/drawing" }], [/closed/, { plan: null }]]) {
+    const x = await handover(t, more);
+    x.send();
+    await until(() => x.told.length, "the answer");
+    assert.equal(x.told[0].ok, false); assert.match(x.told[0].why, says);
+    assert.deepEqual([x.ran, x.drawing()], [[], null]);
+  }
+});
+
+test("a Quest panel that doesn't open is a no, and leaves no changes behind for a card later", async (t) => {
+  for (const open of [async () => ({ code: 1, stdout: "", stderr: "no" }), async () => { throw new Error("not installed"); }]) {
+    const x = await handover(t, { open });
+    x.send();
+    await until(() => x.told.length, "the answer");
+    assert.equal(x.told[0].ok, false); assert.match(x.told[0].why, /could not be opened/);
+    assert.equal(x.drawing(), null);
+  }
 });

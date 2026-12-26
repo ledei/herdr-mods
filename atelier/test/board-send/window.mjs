@@ -18,11 +18,12 @@ const UNCOVERED = `    let sel = NSSelectorFromString("_setWindowOcclusionDetect
     unsafeBitCast(web.method(for: sel), to: Set.self)(web, sel, false)
 `;
 
-/** {port, token}: where it listens; on(line => …): every line it sends; send(op): one to it; js(id, code, args): its answer. */
-export async function openWindow(t, { w = 807, h = 836 } = {}) {
+/** portFile: where the mod looks for it. on(line => …): every line it sends; send(op): one to it; js(tab, code, args): its answer. */
+export async function openWindow(t, { w = 807, h = 836, portFile = null } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atelier-window-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const src = fs.readFileSync(SOURCE, "utf8"), bin = path.join(dir, "atelier-web"), portFile = path.join(dir, "port");
+  const src = fs.readFileSync(SOURCE, "utf8"), bin = path.join(dir, "atelier-web");
+  portFile ??= path.join(dir, "port");
   assert.equal(src.split(FROM).length, 2, "the line this test adds to is there once");
   fs.writeFileSync(path.join(dir, "main.swift"), src.replace(FROM, FROM + UNCOVERED));
   execFileSync("xcrun", ["swiftc", "-swift-version", "5", "-Onone", path.join(dir, "main.swift"), "-o", bin], { stdio: "pipe" });
