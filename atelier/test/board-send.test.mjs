@@ -39,7 +39,9 @@ test("one bad field refuses the whole send, and says which one", () => {
     [/reason/, { why: undefined }], [/reason/, { why: 5 }], [/200/, { why: "a".repeat(201) }],
   ];
   for (const [says, more] of fields) {
-    assert.match(why(message({ changes: [change(), change(more)] })) ?? "taken", says, JSON.stringify(more));
+    const said = why(message({ changes: [change(), change(more)] })) ?? "taken";
+    assert.match(said, says, JSON.stringify(more));
+    assert.match(said, /^Change 2: /, "and in which change");
   }
   for (const bad of [null, "x", [], 5]) assert.match(why(message({ changes: [bad] })) ?? "taken", /step/, JSON.stringify(bad));
   assert.equal(why(message({ v: 0, changes: Array(30).fill(change({ step: "a".repeat(60), agent: "a".repeat(24), model: "a".repeat(80), effort: "a".repeat(60), why: "a".repeat(200) })) })), null, "each at its limit");
@@ -140,10 +142,12 @@ test("not while an agent takes steps in the board, and not for 2 seconds after t
   two();
   await clock.tick(1900);
   assert.match(send().why, /agent/, "1.9 s after");
-  await clock.tick(200);
+  await clock.tick(99);
+  assert.match(send().why, /agent/, "1.999 s after");
   assert.deepEqual(app, []);
+  await clock.tick(1);
   send();
-  assert.equal(app.length, 1, "2.1 s after");
+  assert.equal(app.length, 1, "2 s after");
   s.answered(app[0].ref, true);
   s.step("Other.dc.html");
   s.send(b, message());
