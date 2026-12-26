@@ -270,7 +270,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals'); // never navigates the shell
     b.frame = f; b.booted = false;
     // A board loaded again, also by itself, keeps its frame and its window: only loads tells the two apart (tell).
-    f.addEventListener('load', () => { if (b.frame === f && f.getAttribute('src')) { b.loads++; b.ready = true; } });
+    f.addEventListener('load', () => { if (f.getAttribute('src')) { b.loads++; b.ready = true; } });
     watchLoad(b);
     b.el.append(f);
     loadQ.push(b);
