@@ -10,7 +10,7 @@ import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { changedLines } from '../lib/plan-versions.mjs';
 import { postText, quoteText } from '../mod/chat-state.js';
-import { swarmPaths, updateMembers, updatePlan, updateRun } from '../lib/store.mjs';
+import { appendPost, swarmPaths, updateMembers, updatePlan, updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
 
@@ -521,6 +521,98 @@ test('one line: a no typed into a broken one still counts, and a yes in it appro
   }
   assert.ok(!decisions.unclearAnswer(post(5, `${ONE} Why: "see #3 no"`), [ask3]), 'the reason of a whole one is no answer');
   assert.ok(decisions.unclearAnswer(post(5, '@coordinator switch @read: anyone, #3 yes'), [ask3]));
+});
+
+// ---- A "no" is never lost beside a switch, and a "yes" is never made up there (the person's own way) ----
+
+/** The four questions that only the person's own "#N yes" or "#N no" answers, each asked anew by `ask()`. */
+const OWN_YES = {
+  'another finish line': async () => {
+    const s = await quest();
+    return [s, async () => (await s.call('swarm_decide', { kind: 'ask', what: 'Allow 3 failures?', why: 'your finish line', default: 'keep it', finish_line: '- `npm test` ends with at most 3 failures' })).seq];
+  },
+  'something new': async () => {
+    const s = await quest();
+    return [s, async () => appendPost(s.appHome, s.id, { from: 'coordinator', kind: 'decision', text: 'q', decision: { kind: 'ask', adds: true, what: 'w', why: 'y', default: 'd' } }).seq];
+  },
+  'new fix rounds': async () => {
+    const s = await quest();
+    return [s, async () => appendPost(s.appHome, s.id, { from: 'coordinator', kind: 'decision', text: 'q', decision: { kind: 'ask', reopens: { quest: 'q1' }, what: 'w', why: 'y', default: 'd' } }).seq];
+  },
+  'a design': async () => {
+    const s = chats(await setup().start());
+    const canvas = path.join(s.tmp, 'canvas');
+    fs.mkdirSync(canvas, { recursive: true });
+    fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
+    let n = 0;
+    return [s, async () => {
+      fs.writeFileSync(path.join(canvas, `B${++n}.dc.html`), 'a board');
+      return (await s.srv.design(s.id, 'ask', ['--canvas', canvas, '--board', `B${n}`])).question;
+    }];
+  },
+};
+
+/** What the box sends for the typed text, through the command that the panel runs. */
+const command = async (s, text, chip) => {
+  const r = await s.cli(['post-person', s.id, postText(text, chip, ['read', 'check'])], { HC_TERMINAL_ID: 't77' });
+  assert.ok(r.ok, r.error);
+  return r.data.seq;
+};
+const decide = (s, answers, person_post) => s.call('swarm_decide', { kind: 'answered', answers, person_post, what: 'as they said' });
+
+/** Texts with a "#N" that only look like a switch, or stand beside one: none of them may hide what they say. */
+const LOOKS = (word) => [
+  `switch @read: no wait, #N ${word}`,
+  `switch @read: claude haiku medium. #N ${word}`,
+  `@coordinator switch @read: anyone, and #N ${word}`,
+  `@coordinator switch @read: claude haiku medium. #N ${word}`,
+  `@coordinator switch @read: claude haiku medium. Why: "x" #N ${word}`,
+  `@coordinator\nswitch @read: claude haiku medium #N ${word}`,
+  `@coordinator\nswitch @read: claude haiku medium. Why: "x". #N ${word}`,
+  `@coordinator\nswitch @read: claude haiku medium.\nswitch @check: #N ${word}`,
+  `@coordinator\nswitch @read: claude haiku medium.\n\nswitch @check: anyone. Why: "#N ${word}"`,
+  `@coordinator \nswitch @read: anyone. Why: "#N ${word}"`,
+  `@coordinator\r\nswitch @read: anyone. Why: "#N ${word}"`,
+  `hello\nswitch @read: claude haiku medium. Why: "#N ${word}"`,
+  `@coordinator switch @read: anyone. Why: "${'x'.repeat(200)} #N ${word}"`,
+];
+
+for (const [kind, make] of Object.entries(OWN_YES)) {
+  test(`own yes, ${kind}: a no beside a switch takes the earlier yes back, whatever is chosen in the box`, async () => {
+    const [s, ask] = await make();
+    const chips = [null, 'all', 'read', 'check'];
+    for (const [i, text] of LOOKS('no').entries()) {
+      // Every text with one choice in the box, and the first one with all of them.
+      for (const chip of i ? [chips[i % 4]] : chips) {
+        const q = await ask();
+        const yes = await command(s, `#${q} yes`, chip);
+        const no = await command(s, text.replaceAll('#N', `#${q}`), chip);
+        const what = `${chip}: ${text}`;
+        await assert.rejects(decide(s, q, yes), new RegExp(`latest answer to #${q} is #${no}`), what);
+        assert.equal(decisions.answeredQuestion({ answers: q, person_post: no }, s.posts()).approved, false, what);
+      }
+    }
+  });
+}
+
+test('own yes: a yes in a line that only looks like a switch approves nothing, and the board says so', async () => {
+  const [s, ask] = await OWN_YES['another finish line']();
+  for (const [i, text] of LOOKS('yes').entries()) {
+    const q = await ask();
+    const before = s.posts().length;
+    const yes = await command(s, text.replaceAll('#N', `#${q}`), [null, 'all', 'read', 'check'][i % 4]);
+    await assert.rejects(decide(s, q, yes), /does not answer it/, text);
+    assert.ok(s.posts().slice(before).some((p) => /is not clear, so nothing is approved/.test(p.text)), text);
+  }
+});
+
+test('own yes: in the reason of a switch that is whole, in both forms, "#N no" and "#N yes" are no answer', async () => {
+  const [s, ask] = await OWN_YES['another finish line']();
+  const q = await ask();
+  const yes = await command(s, `#${q} yes`, null);
+  for (const text of [`@coordinator switch @read: anyone. Why: "see #${q} no"`, `@coordinator\nswitch @read: claude haiku medium. Why: "#${q} no"\nswitch @check: anyone. Why: "#${q} yes"`]) await command(s, text, null);
+  await decide(s, q, yes);
+  assert.equal(s.posts().findLast((p) => p.decision?.kind === 'answered').decision.approved, true);
 });
 
 test('one line: with anything before or after it, or quoted from the plan, it is ordinary text and switches nobody', async () => {
