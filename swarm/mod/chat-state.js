@@ -82,6 +82,7 @@ export function mentionsIn(text, names) {
 /** The post text sent: an @ prefix for the chip's agent (or @all), unless the text already names it (or, with no chip, any agent). */
 export function postText(raw, chip, names = []) {
   const text = String(raw || "").trim();
+  if (text.startsWith("@coordinator switch @")) return text; // a switch counts only as the whole message
   const t = wakeTarget(chip);
   const named = mentionsIn(text, names);
   if (t === "all") return named.length ? text : `@all ${text}`;
