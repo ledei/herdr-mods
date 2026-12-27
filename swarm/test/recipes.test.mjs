@@ -776,6 +776,8 @@ const BUILT = [
   ['side-quests', 'the merged fix wakes the same checker', 'bin/herdr-swarm.mjs', 'is woken by itself'],
   ['side-quests', '`waits to be woken`: leave it', 'bin/herdr-swarm.mjs', 'waits to be woken for step'],
   ['side-quests', '`Go on by hand: swarm_add …`', 'bin/herdr-swarm.mjs', 'Go on by hand: swarm_add'],
+  ['side-quests', 'or that nobody is woken because a case failed', 'lib/side-quests.mjs', 'a case failed, and the coordinator says who mends it'],
+  ['SKILL', "a no counts anywhere, except in a switch's reason", 'lib/decisions.mjs', 'A yes approves something, so it has to stand on a line'],
   ['side-quests', 'A `done` that changed nothing wakes nobody', 'lib/side-quests.mjs', 'said it is done and changed nothing that was not known before'],
   ['side-quests', 'The first checker and prover of a step are still yours', 'bin/herdr-swarm.mjs', "the first of that lane is the coordinator's to start"],
   ['side-quests', 'Only tests changed after a `VERIFIED`\\? Record it', 'bin/herdr-swarm.mjs', 'record'],
@@ -793,7 +795,7 @@ test('skill pages: the lines they give are read by the tools', () => {
   const skill = source('skill/quest/SKILL.md');
   const line = /`(@coordinator switch @[^`]*)`/.exec(skill)[1];
   assert.deepEqual(switchesIn(line).map((x) => [x.name, x.to]), [['build', { provider: 'claude', model: 'opus', effort: 'high' }]]);
-  assert.deepEqual(testersIn(`## Agents\n${/`(- tests: [^`]*)`/.exec(source('skill/quest/evidence.md'))[1]}\n`), { tests: { 'test-a': ['2', '5'], 'test-b': ['1', '3'] }, odd: [] });
+  assert.deepEqual(testersIn(`## Agents\n${/`(tests: [^`]*)`/.exec(source('skill/quest/evidence.md'))[1]}\n`), { tests: { 'test-a': ['2', '5'], 'test-b': ['1', '3'] }, odd: [] });
   const asked = (words) => { const head = /`(About "\.\.\." in the plan:)`/.exec(skill)[1]; return words.startsWith(head.split('...')[0]); };
   assert.ok(asked(quoteText([{ head: 'Step 1', text: 'x' }], '')), quoteText([{ head: 'Step 1', text: 'x' }], ''));
   const ask = { seq: 3, kind: 'decision', from: 'coordinator', decision: { kind: 'ask', adds: true, what: 'w', why: 'y', default: 'd' } };

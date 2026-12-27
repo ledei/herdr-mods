@@ -4,7 +4,7 @@ Read this when you write the plan, check a step, judge the whole, or write the r
 
 ## In the plan (coordinator)
 
-Add both sections. The plan check reads them, and approval locks them. "## Agents" can also say who tests what, on a line of its own: `- tests: @test-a 2, 5; @test-b 1, 3`. Each of them needs its own line there, in a role that checks.
+Add both sections. The plan check reads them, and approval locks them. "## Agents" can also say who tests what, on a line of its own with no dash in front: `tests: @test-a 2, 5; @test-b 1, 3`. Each of them needs its own line there, in a role that checks.
 
 ```md
 ## Proof

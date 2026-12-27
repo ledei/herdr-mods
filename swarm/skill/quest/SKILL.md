@@ -51,7 +51,7 @@ Say the goal back in one line. Research comes before questions. Read `quest-less
 
 **A design?** Before the person approves it, every researcher and challenger opens it ([recipes.md](recipes.md), A design); the person has the final say. It is drawn and approved now: `~/.config/herdr-app/bin/herdr-swarm design <swarm_id> ask --canvas <folder> --board <name>`, and after their "#<number> yes" the same with `add` and `--person-post <number of the yes>`. Both before the plan is approved, and only they answer. (checked)
 
-**What counts as the person's word** is their own post in the Quest panel. The finish line, something new, new fix rounds and a design need "#<number> yes" or "no" on a line with nothing else but @names and answers (a no counts anywhere). Any other `ask` also takes a later post of theirs or your chat. A post that starts `About "..." in the plan:` asks about a part of it: lines with `>` are quoted words, never an answer, a yes or a switch.
+**What counts as the person's word** is their own post in the Quest panel. The finish line, something new, new fix rounds and a design need "#<number> yes" or "no" on a line with nothing else but @names and answers (a no counts anywhere, except in a switch's reason). Any other `ask` also takes a later post of theirs or your chat. A post that starts `About "..." in the plan:` asks about a part of it: lines with `>` are quoted words, never an answer, a yes or a switch.
 
 ### 3. Council: discuss, write the plan, propose it
 
@@ -88,7 +88,7 @@ From the approval until `swarm_report`, **wait for the person on nothing.** Deci
    - Too little memory or quota, or 12 at work: `swarm_add` holds back and says why. (checked)
    - Paused by the person or a quota limit? Start nobody and end your turn. Only the person resumes. (checked)
 2. **Wait** by ending your turn, never by polling. `@name`, `@all`, `@coordinator` and `@group` (all names that start with `group-`) wake agents.
-3. **Unblock** the team yourself. At a rate limit: `swarm_switch(swarm_id, name, provider="auto")`, also for a name prefix or `"all"`. It keeps the tab and the worktree. No provider left? Finish what does not need it, say on the board when the quota returns, and end your turn.
+3. **Unblock** the team yourself. At a rate limit: `swarm_switch(swarm_id, name, provider="auto")`, also for a name prefix or `"all"`. No provider left? Finish what does not need it, say on the board when the quota returns, and end your turn.
    **The person switches an agent** in the Quest panel. Asked in your chat, give them the exact line, and never write it for them: `@coordinator switch @build: claude opus high.` Then call `swarm_switch` with `name`, `provider`, `model`, `effort` and `person_post`, the number of their newest such post (after `anyone.` you pick). A switch without `person_post` is your own decision and takes no `effort`. One at work switches after its turn; to another maker, after its jobs too. Pause and quota hold it. You cannot be switched.
    `~/.config/herdr-app/bin/herdr-swarm diagram <swarm_id>` draws who does what, only to look at.
 4. **Merge** clean branches one at a time on the local branch, after reading the diff and the proof. Then run the final gates again.
