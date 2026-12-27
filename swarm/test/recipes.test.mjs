@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { parseAgents } from '../lib/agents.mjs';
+import { parseAgents, testersIn } from '../lib/agents.mjs';
+import { answeredQuestion, switchesIn } from '../lib/decisions.mjs';
+import { quoteText } from '../mod/chat-state.js';
 import { proofLevel, readProofPlan } from '../lib/evidence.mjs';
-import { CHAT_POSTS, CHAT_WORDS, MAX_PARALLEL, checkPlanFile } from '../lib/gate.mjs';
+import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, MAX_PARALLEL, checkPlanFile } from '../lib/gate.mjs';
 import { pipelineFailures } from '../lib/pipeline.mjs';
 import { readAnswer } from '../lib/plan-versions.mjs';
 import { FIX_ROUNDS } from '../lib/side-quests.mjs';
@@ -753,6 +755,49 @@ test('skill pages: the numbers, answers and arguments they name are the tools\' 
   }
   const actions = [...pages['side-quests'].matchAll(/^\| `(\w+)` \|/gm)].map((m) => m[1]).filter((name) => name !== 'do'); // its header
   assert.deepEqual([...actions].sort(), [...props.swarm_side_quest.do.enum].sort(), 'the table of actions is the tool\'s own');
+});
+
+// What steps 11 to 18 built: [page, what it says there, file of the tool, what the tool has for it].
+const BUILT = [
+  ['SKILL', 'exactly the line|give them the exact line, and never write it for them', 'mod/chat-state.js', 'text.startsWith("@coordinator switch @")'],
+  ['SKILL', '`person_post`, the number of their newest such post', 'bin/herdr-swarm.mjs', 'person_post: { type: \'integer\''],
+  ['SKILL', 'without `person_post` is your own decision and takes no `effort`', 'bin/herdr-swarm.mjs', 'effort goes with person_post'],
+  ['SKILL', 'to another maker, after its jobs too', 'bin/herdr-swarm.mjs', 'it switches when its turn ends'],
+  ['SKILL', 'Pause and quota hold it', 'bin/herdr-swarm.mjs', "'paused'"],
+  ['SKILL', 'You cannot be switched', 'lib/decisions.mjs', 'the coordinator cannot be switched'],
+  ['SKILL', 'herdr-swarm diagram <swarm_id>` draws who does what, only to look at', 'bin/herdr-swarm.mjs', "cmd === 'diagram'"],
+  ['SKILL', 'design <swarm_id> ask --canvas <folder> --board <name>`[^\\n]*`--person-post', 'bin/herdr-swarm.mjs', 'design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>] [--person-post'],
+  ['SKILL', 'Both before the plan is approved, and only they answer', 'bin/herdr-swarm.mjs', 'a design cannot be approved with it any more'],
+  ['SKILL', 'or `in_chat` \\(their words\\)', 'lib/decisions.mjs', "in_chat: 'what they wrote in your chat'"],
+  ['SKILL', 'need "#<number> yes" or "no" on a line with nothing else', 'lib/decisions.mjs', 'What they write in your chat does not count for it'],
+  ['SKILL', 'quoted words, never an answer, a yes or a switch', 'mod/chat-state.js', 'About "'],
+  ['SKILL', 'or what the person switched it to', 'bin/herdr-swarm.mjs', 'switches.lines'],
+  ['side-quests', '`wakes: true` in `plan.json`, a failed check wakes', 'bin/herdr-swarm.mjs', 'wakes: true'],
+  ['side-quests', 'the merged fix wakes the same checker', 'bin/herdr-swarm.mjs', 'is woken by itself'],
+  ['side-quests', '`waits to be woken`: leave it', 'bin/herdr-swarm.mjs', 'waits to be woken for step'],
+  ['side-quests', '`Go on by hand: swarm_add …`', 'bin/herdr-swarm.mjs', 'Go on by hand: swarm_add'],
+  ['side-quests', 'A `done` that changed nothing wakes nobody', 'lib/side-quests.mjs', 'said it is done and changed nothing that was not known before'],
+  ['side-quests', 'The first checker and prover of a step are still yours', 'bin/herdr-swarm.mjs', "the first of that lane is the coordinator's to start"],
+  ['side-quests', 'Only tests changed after a `VERIFIED`\\? Record it', 'bin/herdr-swarm.mjs', 'record'],
+  ['recipes', `holds no findings, and its limit at the Council is ${COUNCIL_POSTS} posts`, 'lib/gate.mjs', 'export const COUNCIL_POSTS'],
+];
+
+test('skill pages: what the newest steps built is said, and the tools still do it', () => {
+  for (const [page, says, file, has] of BUILT) {
+    assert.match(source(`skill/quest/${page}.md`), new RegExp(says), `${page}.md: ${says}`);
+    assert.ok(source(file).includes(has), `${file} no longer has "${has}", which ${page}.md rests on`);
+  }
+});
+
+test('skill pages: the lines they give are read by the tools', () => {
+  const skill = source('skill/quest/SKILL.md');
+  const line = /`(@coordinator switch @[^`]*)`/.exec(skill)[1];
+  assert.deepEqual(switchesIn(line).map((x) => [x.name, x.to]), [['build', { provider: 'claude', model: 'opus', effort: 'high' }]]);
+  assert.deepEqual(testersIn(`## Agents\n${/`(- tests: [^`]*)`/.exec(source('skill/quest/evidence.md'))[1]}\n`), { tests: { 'test-a': ['2', '5'], 'test-b': ['1', '3'] }, odd: [] });
+  const asked = (words) => { const head = /`(About "\.\.\." in the plan:)`/.exec(skill)[1]; return words.startsWith(head.split('...')[0]); };
+  assert.ok(asked(quoteText([{ head: 'Step 1', text: 'x' }], '')), quoteText([{ head: 'Step 1', text: 'x' }], ''));
+  const ask = { seq: 3, kind: 'decision', from: 'coordinator', decision: { kind: 'ask', adds: true, what: 'w', why: 'y', default: 'd' } };
+  assert.throws(() => answeredQuestion({ answers: 3, in_chat: 'yes' }, [ask]), /does not count/);
 });
 
 // Each "(checked)" on a page, and the refusal in the tools that it rests on: [page, words on the same line, file, words of the refusal].
