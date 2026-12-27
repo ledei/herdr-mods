@@ -951,6 +951,13 @@ test('switch: the coordinator\'s own switch gives way to a choice of the person 
 
 const TESTED = (line, more = {}) => planText({ steps: THREE_STEPS, quests: TWO, ...more }).replace('## Agents\n', `## Agents\n${line}\n\n`).replace('- read (researcher)', '- check-b (tester): claude sonnet high, because it reads faster\n- read (researcher)');
 
+test('plan: the line for who tests what, as the skill writes it, passes swarm_propose and is read', async () => {
+  const page = fs.readFileSync(new URL('../skill/quest/evidence.md', import.meta.url), 'utf8');
+  const line = /`((?:- )?tests: [^`]*)`/.exec(page)[1].replace('@test-a 2, 5', '@check 2, 3').replace('@test-b 1, 3', '@check-b 1');
+  const s = await proposed({}, async (s) => fs.writeFileSync(s.planFile, TESTED(line)));
+  assert.deepEqual(agents.testersIn(s.file()), { tests: { check: ['2', '3'], 'check-b': ['1'] }, odd: [] });
+});
+
 test('plan: the line that says who tests what is read, also with other marks, and a plan without it still works', () => {
   assert.deepEqual(agents.testersIn(TESTED('tests: @check 1, 3; @check-b 2')), { tests: { check: ['1', '3'], 'check-b': ['2'] }, odd: [] });
   assert.deepEqual(agents.testersIn(TESTED('Tests: `@check` step 1 and 3; @Check-b 2.')).tests, { check: ['1', '3'], 'check-b': ['2'] });
