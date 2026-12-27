@@ -5,7 +5,7 @@ description: Run a Quest: coordinate a cross-provider team (Swarm) of live click
 
 # Quest (`/quest`)
 
-You coordinate a team of agents, each a real chat tab in Herdr. The person approves the plan before anything is built. Idle agents use 0 tokens and wake when they are `@mentioned` on the shared board.
+You coordinate a team of agents, each a real chat tab in Herdr. The person approves the plan before anything is built.
 
 **Tools:** `swarm_models`, `swarm_plan`, `swarm_add`, `swarm_side_quest`, `swarm_council`, `swarm_propose`, `swarm_decide`, `swarm_report`, `swarm_post`, `swarm_read`, `swarm_switch`, `swarm_kill` in the `herdr-swarm` MCP. Not loaded? Same tools, no restart: `~/.config/herdr-app/bin/herdr-swarm call <tool> '<json>'`
 
@@ -27,7 +27,7 @@ A quest without `rules` in `plan.json` finishes by older rules. One without `sta
 
 Plan, start agents, review diffs and proof, merge. Do not build steps yourself, except to fix how merged parts fit together.
 
-**Picking up again** after a restart, a compaction or a long pause: first read the plan file, the board and the decisions (`swarm_read` returns `decisions`). Check old claims again: is that commit still the newest, does that test still pass? In a new session, take the coordinator's seat: `swarm_plan` with `swarm_id`, `title` and `coordinator_terminal: "$HC_TERMINAL_ID"`.
+**Picking up again** after a restart, a compaction or a long pause: first read the plan file, the board and the decisions (`swarm_read` returns `decisions`). Check old claims again. In a new session, take the coordinator's seat: `swarm_plan` with `swarm_id`, `title` and `coordinator_terminal: "$HC_TERMINAL_ID"`.
 
 ### 1. Keep: restate the request
 
@@ -111,7 +111,7 @@ Rerun the most important commands yourself. Then call `swarm_report` with `text`
 - what was built, step by step, and what was not checked;
 - what the next quest can learn: what the Council changed, how many fix rounds, how long the proof took, what the person corrected. Add those lines to `quest-lessons.md` in the project's notes too.
 
-It is refused while a step is unfinished or the final code untested. (checked) "Put back" in it means that an older session saved the quest without what was approved: restart that session.
+It is refused while a step is neither VERIFIED on the final code nor stopped, files are uncommitted, a newer branch is left out, or a file that no step owns changed after the last test of the whole. (checked) "Put back" in it means that an older session saved the quest without what was approved: restart that session.
 
 Then stop. The person reviews.
 
