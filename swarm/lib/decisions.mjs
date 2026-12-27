@@ -50,9 +50,11 @@ const ANSWERS = /^[\s:.,!]*(?:(?:@[\w-]+|#\d+[\s:,.]{1,5}(?:yes|no|ja|nej))(?:[\
  */
 function saysTo(n, { text }) {
   const said = (part) => [...part.matchAll(new RegExp(`#${n}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu'))].map((m) => /^[yj]/i.test(m[1]));
-  // A broken one-line switch is no switch: what stands in it still counts, so that a no is never lost.
-  const one = oneLine(text);
-  const own = one && readSwitch(one).problem ? text : besideSwitches(text);
+  // Only a line that is read as a whole switch is left out, for its reason. What stands in any other line counts, also
+  // in one that only looks like a switch, so that a no is never lost.
+  const found = switchesIn(text);
+  const whole = (x) => Boolean(x) && !x.problem;
+  const own = oneLine(text) ? (whole(found[0]) ? '' : text) : String(text ?? '').split('\n').filter((_, i) => !whole(found[i - 1])).join('\n'); // the block begins at line 1
   const all = said(own);
   if (!all.length) return undefined;
   if (!all.includes(true)) return false;
