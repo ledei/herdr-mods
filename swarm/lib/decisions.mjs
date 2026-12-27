@@ -50,7 +50,9 @@ const ANSWERS = /^[\s:.,!]*(?:(?:@[\w-]+|#\d+[\s:,.]{1,5}(?:yes|no|ja|nej))(?:[\
  */
 function saysTo(n, { text }) {
   const said = (part) => [...part.matchAll(new RegExp(`#${n}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu'))].map((m) => /^[yj]/i.test(m[1]));
-  const own = besideSwitches(text);
+  // A broken one-line switch is no switch: what stands in it still counts, so that a no is never lost.
+  const one = oneLine(text);
+  const own = one && readSwitch(one).problem ? text : besideSwitches(text);
   const all = said(own);
   if (!all.length) return undefined;
   if (!all.includes(true)) return false;
@@ -165,8 +167,22 @@ function readSwitch(line) {
   return problem ? not(problem) : { line, name, to, why: plainWhy(why) };
 }
 
-/** The switches in a message: only the unbroken block right under a first line that is exactly "@coordinator". The rest is text. */
+/**
+ * The switch of a message that is one line and nothing else, as the panel's box sends it: "@coordinator switch @x: …". Else
+ * null, also with words after its end: that is ordinary text. A line that is only broken is one, and says what is wrong.
+ */
+function oneLine(text) {
+  const line = /^@coordinator (switch @\S+:.*)$/.exec(String(text ?? ''))?.[1]; // "." takes no line break
+  if (!line) return null;
+  const at = line.indexOf(WHY);
+  const after = at < 0 ? /\. /.test(line) : /"./.test(line.slice(at + WHY.length));
+  return after ? null : line;
+}
+
+/** The switches in a message: that one line, or the unbroken block right under a first line that is exactly "@coordinator". The rest is text. */
 export function switchesIn(text) {
+  const one = oneLine(text);
+  if (one) return [readSwitch(one)];
   const [first, ...lines] = String(text ?? '').split('\n');
   if (first !== '@coordinator') return [];
   const end = lines.findIndex((l) => !l.startsWith('switch '));
@@ -174,7 +190,7 @@ export function switchesIn(text) {
 }
 
 /** A message without its lines that switch somebody: whom only they name is not written to. */
-export const besideSwitches = (text) => String(text ?? '').split('\n').filter((l) => !/^switch @\S+:/.test(l)).join('\n');
+export const besideSwitches = (text) => (oneLine(text) ? '' : String(text ?? '').split('\n').filter((l) => !/^switch @\S+:/.test(l)).join('\n'));
 
 /** The message that carries these changes: [{ agent, maker, model, effort, why? }]. Throws with what is wrong with one. */
 export function switchText(changes) {
@@ -200,7 +216,7 @@ export function personSwitch({ posts, used, agents }, { person_post, name, provi
   const post = posts.find((p) => p.seq === person_post);
   if (!post?.as_person) throw new Error(`#${person_post} is not a post by the person. Only they decide this in the Quest panel; without it a switch is your own decision, with a reason and without person_post.`);
   const found = about(post);
-  if (!found.length) throw new Error(`#${person_post} says nothing about @${name}: a switch stands on a line of its own, "switch @${name}: <maker> <model> <effort>.", right under "@coordinator".`);
+  if (!found.length) throw new Error(`#${person_post} says nothing about @${name}: a switch is the whole message, "@coordinator switch @${name}: <maker> <model> <effort>.", or a line of its own right under "@coordinator".`);
   const newest = posts.findLast((p) => about(p).length);
   if (newest.seq !== post.seq) throw new Error(`#${newest.seq} is the person's newest message about @${name}, so #${post.seq} does not count any more. Use #${newest.seq}.`);
   if (found.length > 1) throw new Error(`#${post.seq} has two lines about @${line}, so nobody knows which one counts. Ask the person to choose again.`);

@@ -9,6 +9,7 @@ import { BIN, GROWN, planText, running, setup, standIns, THREE_STEPS, TWO, until
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { changedLines } from '../lib/plan-versions.mjs';
+import { postText, quoteText } from '../mod/chat-state.js';
 import { swarmPaths, updateMembers, updatePlan, updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
@@ -458,6 +459,110 @@ test('switch: typed in the panel\'s own box, which names no receiver, it wakes o
   assert.deepEqual(await woken('@coordinator\nswitch @read: claude haiku medium.\n@check look at the tests again'), ['check']);
   assert.deepEqual(await woken('@read please switch to the other file'), ['read']);
   assert.deepEqual(await woken('how is it going?'), ['read', 'check'], 'as before');
+});
+
+// ---- The same on one line, which is all the panel's box can send ----
+
+const ONE = '@coordinator switch @read: claude haiku medium.';
+/** What the box sends for the typed line, and the person posting it from their own terminal, with no receiver named. */
+const typed = async (s, text, chip = null, names = ['read', 'check']) => (await s.make('t77').personPost(s.id, postText(text, chip, names), { terminal: 't77' })).seq;
+const HAIKU = (person_post, name = 'read') => ({ name, provider: 'claude', model: 'haiku', effort: 'medium', person_post });
+
+test('one line: typed in the panel\'s box, with no chip, @all or its own agent chosen, it switches that agent and wakes only the coordinator', async () => {
+  for (const chip of [null, 'all', 'read']) {
+    const s = await quest();
+    for (const name of ['read', 'check']) await s.add(name, { workspace: 'reviewer' });
+    const before = ['read', 'check'].map((n) => s.sent(n));
+    const person_post = await typed(s, ` ${ONE} `, chip);
+    assert.equal(s.posts().find((p) => p.seq === person_post).text, ONE, String(chip));
+    assert.deepEqual(['read', 'check'].map((n) => s.sent(n)), before, `woken with chip ${chip}`);
+    assert.ok(s.sent('coordinator').includes('switch @read: claude haiku medium.'), String(chip));
+    const r = await s.call('swarm_switch', HAIKU(person_post));
+    assert.deepEqual([r.switched.map((x) => x.name ?? x), r.skipped], [['read'], []], String(chip));
+    assert.equal(s.runs('read'), 'claude haiku medium', String(chip));
+  }
+});
+
+test('one line: with another agent chosen in the box it still goes as typed, also for one the box does not know', async () => {
+  for (const chip of [null, 'all', 'read', 'check']) for (const names of [['read', 'check'], ['check']]) assert.equal(postText(ONE, chip, names), ONE, `${chip} ${names}`);
+  assert.equal(postText('@coordinator just you', 'check', ['check']), '@check @coordinator just you', 'other text still gets the chip');
+  const s = await quest();
+  await s.add('check', { workspace: 'reviewer' });
+  const before = s.sent('check');
+  const person_post = await typed(s, ONE, 'check', ['check']);
+  assert.equal(s.sent('check'), before);
+  assert.equal((await s.call('swarm_switch', HAIKU(person_post))).skipped.length, 0);
+});
+
+test('one line: one that has not started, also with a reason, starts as the person chose', async () => {
+  const s = await quest();
+  const person_post = await typed(s, `${ONE} Why: "only reading, see #3 yes"`, null, []);
+  const r = await s.call('swarm_switch', HAIKU(person_post));
+  assert.deepEqual([r.switched, r.skipped], [[], []]);
+  await s.add('read', { workspace: 'reviewer' });
+  assert.equal(s.runs('read'), 'claude haiku medium');
+});
+
+test('one line: it is read as the two lines are, also a broken one, and never as a yes or a no', () => {
+  assert.deepEqual(decisions.switchesIn(ONE), lineOf('switch @read: claude haiku medium.'));
+  assert.deepEqual(decisions.switchesIn(`${ONE} Why: "faster"`), lineOf('switch @read: claude haiku medium. Why: "faster"'));
+  assert.equal(decisions.switchesIn('@coordinator switch @read: anyone.')[0].to, 'anyone');
+  assert.match(decisions.switchesIn('@coordinator switch @read: claude haiku medium')[0].problem, /period/);
+  assert.throws(() => ask([post(1, HIGH), post(5, '@coordinator switch @pill: claude sonnet high')]), /#5/, 'a typo in the newest one does not bring the older one back');
+  assert.equal(decisions.besideSwitches(`${ONE} Why: "#3 yes"`), '');
+});
+
+test('one line: a no typed into a broken one still counts, and a yes in it approves nothing', () => {
+  const ask3 = { seq: 3, kind: 'decision', from: 'coordinator', decision: { kind: 'ask', adds: true, what: 'w', why: 'y', default: 'd' } };
+  for (const text of ['@coordinator switch @read: anyone, and #3 no', '@coordinator switch @read: claude haiku medium #3 no']) {
+    const posts = [ask3, post(4, '#3 yes'), post(5, text)];
+    assert.throws(() => decisions.answeredQuestion({ answers: 3, person_post: 4 }, posts), /latest answer to #3 is #5/, text);
+    assert.equal(decisions.answeredQuestion({ answers: 3, person_post: 5 }, posts).approved, false, text);
+  }
+  assert.ok(!decisions.unclearAnswer(post(5, `${ONE} Why: "see #3 no"`), [ask3]), 'the reason of a whole one is no answer');
+  assert.ok(decisions.unclearAnswer(post(5, '@coordinator switch @read: anyone, #3 yes'), [ask3]));
+});
+
+test('one line: with anything before or after it, or quoted from the plan, it is ordinary text and switches nobody', async () => {
+  const notOne = {
+    'a line before': `hello\n${ONE}`,
+    'an empty line before': `\n${ONE}`,
+    'a line after': `${ONE}\nthanks`,
+    'words before': `please ${ONE}`,
+    'words after': `${ONE} thanks`,
+    'words after the reason': `${ONE} Why: "faster" thanks`,
+    'two on one line': `${ONE} switch @check: anyone.`,
+    'another receiver first': `@check ${ONE}`,
+    'in quote marks': `"${ONE}"`,
+    'in code': `\`${ONE}\``,
+    'a marked part of the plan': quoteText([{ head: 'Step 1', text: ONE }], ''),
+    'plain words': '@coordinator switch read to haiku',
+  };
+  for (const [what, text] of Object.entries(notOne)) {
+    assert.ok(decisions.switchesIn(text).every((x) => !x.to), what);
+    assert.throws(() => ask([post(1, text)], { name: 'pill' }), /says nothing about|cannot be used/, what);
+  }
+  const s = await quest();
+  const good = await typed(s, ONE);
+  for (const [what, text] of Object.entries(notOne)) {
+    if (what === 'an empty line before') continue; // the box trims it away
+    const seq = await typed(s, text);
+    await assert.rejects(s.call('swarm_switch', HAIKU(seq)), /says nothing about|cannot be used/, text);
+  }
+  assert.equal((await s.call('swarm_switch', HAIKU(good))).skipped.length, 0);
+});
+
+test('one line: it wakes nobody it names, and whom the two forms do not count for still hears ordinary text', async () => {
+  const s = await quest();
+  for (const name of ['read', 'check']) await s.add(name, { workspace: 'reviewer' });
+  const woken = async (text, more = {}) => {
+    const before = ['read', 'check'].map((n) => s.sent(n));
+    await s.make('t77').personPost(s.id, text, { terminal: 't77', ...more });
+    return ['read', 'check'].filter((n, i) => s.sent(n) !== before[i]);
+  };
+  assert.deepEqual(await woken(ONE), []);
+  assert.deepEqual(await woken(ONE, { to: ['coordinator'] }), []);
+  assert.deepEqual(await woken(`${ONE}\nand @check look again`), ['read', 'check']);
 });
 
 test('switch: one at rest is switched at once, keeps its files and is not sent on, and each answer says what it really runs', async () => {

@@ -28,7 +28,7 @@ On a `build` or a `bug` you can add two things: a **challenge** and **rivals**.
 - **fails** or **not reproduced:** only for a bug, see below.
 - **rivals:** only when you suggest them, see below.
 
-Each field starts at the beginning of a line. Longer text goes below it, indented or in a code block. Other text goes above the first field. A section of your own about recipes, in a cooking app for example, is fine as long as none of its lines starts with one of these field names.
+Each field starts at the beginning of a line. Longer text goes below it, indented or in a code block. Other text goes above the first field.
 
 ## Bug
 
@@ -71,7 +71,7 @@ Done when each has posted or is named as missing. Then show the person the desig
 
 ## A changed plan
 
-The team hears every change before the person does, in the plan, in a design and in how the quest works: told first, the person cannot hear who agrees. This holds until the approval. A quest without `rules: 2` has no versions: edit the file and propose again.
+The team hears every change before the person does, in the plan, in a design and in how the quest works: told first, the person cannot hear who agrees. This holds until the approval. A quest without `rules: 2` has no versions and holds no findings, and its limit at the Council is 4 posts: edit the file and propose again.
 
 - **Only you edit the plan,** and never `plan_file` after its first version or proposal. Edit a copy and send it: `swarm_plan(swarm_id, title, change: "<what and why>", change_file, on: <the version you copied>)`; the first time without `on`. The tool saves the version and sends each agent the changed lines.
 - **Each finished change goes out at once.** A redrawn design, once there is a version: save it again, then `change` without `change_file`. How the quest works: a post by name.

@@ -4,7 +4,7 @@ Read this when you write the plan, check a step, judge the whole, or write the r
 
 ## In the plan (coordinator)
 
-Add both sections. The plan check reads them, and approval locks them.
+Add both sections. The plan check reads them, and approval locks them. "## Agents" can also say who tests what, on a line of its own: `- tests: @test-a 2, 5; @test-b 1, 3`. Each of them needs its own line there, in a role that checks.
 
 ```md
 ## Proof
@@ -93,3 +93,18 @@ After the eval's problems are fixed, everything runs again on the final commit.
 The script writes the part about proof from what was saved: the level, each thing that works with its command, output and commit, and everything not proven. "Needs you" opens with how many of the level's checks passed. Below it stand your open questions and what stopped, then each check that failed, each point the judge did not say yes to and each check that was skipped. Each of those is said once; "Not proven" points to them. "Decided for you" gives each reason to skip on its own line. Do not claim in your own text that something works when that list does not show it. Before you report, rerun the most important commands yourself.
 
 **Leftovers.** Your `text` ends with at most five, the most useful for the person first: what it is, why it matters to them, and an instruction to paste as `/quest ...` in a new chat, which works without having read this quest (folder, what to read, what counts as done). Only what the quest really met: a fault not fixed, something not checked, something asked for and put outside. No new ideas, no time or cost without a measurement. Nothing left? One line says so. A leftover never stands for something the approved plan promised: that is `stopped` or `ask`.
+
+## Researcher brief template
+
+```text
+You are a read-only researcher for: <goal line>.
+Angle: <code map | risks and prior art | how to verify>.
+Read: <repos, folders, docs to start from>. Change nothing.
+Report in one post (@coordinator, kind done), under 300 words:
+- Code map: the files and functions this touches, and who calls them.
+- Risks and prior art: what could break, what already exists, past attempts.
+- How to verify: the commands and checks that prove the change works.
+Cite file paths and line numbers. Say what you did not check.
+Put long output in logs/<name>.log.
+After the reports the Council meets, and it tells you how. "Looks good" does not count there.
+```
