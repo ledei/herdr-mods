@@ -512,6 +512,17 @@ test('one line: it is read as the two lines are, also a broken one, and never as
   assert.equal(decisions.besideSwitches(`${ONE} Why: "#3 yes"`), '');
 });
 
+test('one line: a no typed into a broken one still counts, and a yes in it approves nothing', () => {
+  const ask3 = { seq: 3, kind: 'decision', from: 'coordinator', decision: { kind: 'ask', adds: true, what: 'w', why: 'y', default: 'd' } };
+  for (const text of ['@coordinator switch @read: anyone, and #3 no', '@coordinator switch @read: claude haiku medium #3 no']) {
+    const posts = [ask3, post(4, '#3 yes'), post(5, text)];
+    assert.throws(() => decisions.answeredQuestion({ answers: 3, person_post: 4 }, posts), /latest answer to #3 is #5/, text);
+    assert.equal(decisions.answeredQuestion({ answers: 3, person_post: 5 }, posts).approved, false, text);
+  }
+  assert.ok(!decisions.unclearAnswer(post(5, `${ONE} Why: "see #3 no"`), [ask3]), 'the reason of a whole one is no answer');
+  assert.ok(decisions.unclearAnswer(post(5, '@coordinator switch @read: anyone, #3 yes'), [ask3]));
+});
+
 test('one line: with anything before or after it, or quoted from the plan, it is ordinary text and switches nobody', async () => {
   const notOne = {
     'a line before': `hello\n${ONE}`,
