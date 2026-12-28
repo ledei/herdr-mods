@@ -67,7 +67,7 @@ Find everything first, then fix it once. Faults that are found and fixed one at 
 3. **Sort.** Whoever runs the step waits for both lists. Serious is what loses work, gives a wrong answer, locks someone out, shows data to the wrong person, or breaks something the plan promises. The rest goes on the list of leftovers.
 4. **Fix.** The builder fixes all the serious ones in one round, and runs only the tests of the code it changed.
 5. **Look again,** both, only at the fix and what it touches.
-6. **Everything once.** The whole test suite runs once, before the merge.
+6. **Everything, once for each batch.** Join the changes that are ready, one at a time, on a branch of their own. The whole test suite runs once for each batch, before it is merged, and again on the final commit. Does it fail? Run the failing tests on the changes one by one, and leave out the one that broke them. Never wait for a slow step to fill a batch.
 
 A second fix round is only for a serious fault that is left. The limit on fixes stays.
 
