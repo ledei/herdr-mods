@@ -431,10 +431,14 @@ export class PinQuestions {
   }
 
   // An answer is half-written, or a field here has the keyboard (a window in the background has none).
-  get typing() {
+  // `not`: a question whose words don't count.
+  typing(not) {
     return (this.list ?? []).some((q) => {
-      const form = openQuestion(q) && this.forms.get(q.id);
-      return form && (form.pinFocus != null || form.questions.some((x) => form.written.has(x.id) && form.otherText(x)));
+      const was = this.reopened.get(q.id); // Change: its fields before anything was changed
+      const form = q.id !== not && (openQuestion(q) || was != null) && this.forms.get(q.id);
+      if (!form) return false;
+      if (form.pinFocus != null) return true;
+      return form.snapshot() !== was && form.questions.some((x) => form.written.has(x.id) && form.otherText(x));
     });
   }
 

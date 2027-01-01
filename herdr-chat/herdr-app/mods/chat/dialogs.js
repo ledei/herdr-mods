@@ -101,6 +101,7 @@ export class DialogCard {
   sync(dialog, kept = null, { pin = false, draft = false } = {}) {
     if ((dialog?.id ?? null) === this.id && kept === this.kept) return false;
     const hadKeyboard = this.textDialog || this.form?.otherFocus != null;
+    const inCard = this.kept?.otherFocus != null; // a pin's form says when its card field has it
     // It goes (it timed out, say) while the person types its answer: the next one doesn't get the rest of it.
     const cut = hadKeyboard && this.id !== this.answered && this.id !== dialog?.id
       && (Boolean(this.kept?.released) || Boolean(this.textDialog ? this.value().trim() : this.form.typed()));
@@ -134,8 +135,8 @@ export class DialogCard {
       this.field?.on?.("change", (_e, cx) => this.onChange?.(cx));
     }
     this.textDialog = dialog?.method === "input" || dialog?.method === "editor";
-    if (this.textDialog && !cut) { if (!pin && !draft) this.field.focus(); }
-    else if (hadKeyboard && !pin) this.focusComposer();
+    if (this.textDialog && !cut && !pin && !draft) this.field.focus();
+    else if (hadKeyboard && (!pin || inCard)) this.focusComposer(); // the card's field is gone
     return true;
   }
 

@@ -583,8 +583,10 @@ export default class HerdrChat extends View {
   focusInput() {
     const me = this.myPane();
     if (me && focused()?.tab !== me.tab) return; // never take the keyboard from another tab
+    const d = this.store.state.dialog;
     if (this.picker) this.picker.focus();
-    else if (!this.hasDraft() && !this.pinCard?.typing && this.store.state.dialog && this.dialog.field && ["input", "editor"].includes(this.store.state.dialog.method)) this.dialog.field.focus();
+    // The pin's words for this very question don't count: the card's field says them too.
+    else if (!this.hasDraft() && !this.pinCard?.typing(d?.id) && d && this.dialog.field && ["input", "editor"].includes(d.method)) this.dialog.field.focus();
     else this.composer.focus();
   }
 
@@ -1197,7 +1199,7 @@ export default class HerdrChat extends View {
     this.pinCard.questions.sync();
     const q = this.keptQuestion();
     return this.dialog.sync(this.store.state.dialog, q ? this.pinCard.questions.form(q) : null,
-      { pin: this.pinCard.typing, draft: this.hasDraft() });
+      { pin: this.pinCard.typing(), draft: this.hasDraft() });
   }
 
   // A half-written message. Not whether the composer has the keyboard: a window in the background has none.

@@ -88,9 +88,9 @@ export class PinCard {
     return this.questions.count();
   }
 
-  // The person writes in the card: the poster, or an answer.
-  get typing() {
-    return this.open && (this.ta !== null || (this.tab === "questions" && this.questions.typing));
+  // The person writes in the card: the poster, or an answer. `not`: a question whose words don't count.
+  typing(not) {
+    return this.open && (this.ta !== null || (this.tab === "questions" && this.questions.typing(not)));
   }
 
   // ⌘⌥P and a click on the tab. A key opens at once (no motion on a keyboard action).
