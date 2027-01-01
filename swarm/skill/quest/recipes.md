@@ -94,6 +94,28 @@ While building, the builder, checker and prover of a step are a team. Name them 
 - **What two agents agree** goes in the step's log (`logs/<step>.log`): what, why, who. A replacement reads it first, and its brief says so.
 - The team loosens nothing: nobody approves their own work, and at most two fix rounds. Talk is not a round.
 
+## Early to try, small steps, and an end
+
+Three things to settle while you write the plan. Put them under `## Order`, where the person reads them before the approval. A question or a small job needs none of them.
+
+- **Something to open, early.** The first step that builds something the person can see also gives them a way to open it: a page on this computer, or a build beside the real one. The plan names the step. After each merge, bring it up to date and say on the board, in one line, what is new and what nobody has checked yet. The work does not wait for them; what they find goes on the list of faults. It is never pushed or installed unless the approved plan says so: a shared test site such as staging is then a step of its own. Nothing to see? Say so there.
+- **Small steps, side by side.** One step is one change that can be tested and taken out by itself. Steps that share no files start at the same time, as far as memory and quota allow. When several need the same file, that change comes first, as a step of its own. Name the steps that run side by side. One that waits for another needs a reason there.
+- **A time when looking for faults ends,** as a date and an hour, or as "when each tester has sent one full list". After it nobody starts a new search. Serious faults ([evidence.md](evidence.md), The order of a step) are still fixed, and each fix still gets its second look. Everything else goes in `logs/later.md`, one line each, and the report names that file beside its leftovers. The time never ends a check that the level asks for, and it is no reason to call something tested.
+
+## Fewer tokens, same testing
+
+Most of the cost is long chats that are read again, not the code that is written.
+
+- **Wake only who has work.** Name them. No `@all` once some have finished, and no thanks to an agent that rests: each post makes it read its whole chat again.
+- **Long output goes to a file.** Read the exit code, the counts, the failures and the last lines. Open the file when a number looks odd. A tester always may.
+- **A new job gets a fresh agent** with a short brief: goal, files, what is settled, the `done` check. A fix stays with the builder who made the fault, and the second look with the tester who found it.
+- **Before a long wait,** commit, and put on the board what is done, what is wrong and what comes next. Then a fresh agent can take over.
+- **A hard step gets its plan read** before it is built: another agent looks once for what is wrong or missing. Hard is: several files that depend on each other, saved data, or things that happen at the same time. The step's researcher can do it.
+- **Fit the team to the step** where the level allows it: two agents on a Quick step, more on a hard one. Never lower a level to save tokens.
+- **Only a test changed?** Run that test again and have a tester read the change. The code keeps its result, if the tools still count it.
+
+These stay, whatever they cost: a tester who did not build it, a second look after every code fix, and the full test run on the final commit.
+
 ## Reading ahead
 
 A step or side quest that waits for others can have a read-only agent meanwhile. It reads only what no running step changes, and writes to a file: where each part goes (at which commit), what is missing or contradicts, what it did not check. You settle the gaps and put the file and your answers in the builder's brief.
