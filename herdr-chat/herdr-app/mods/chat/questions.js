@@ -424,9 +424,12 @@ export class PinQuestions {
     return questionCount(this.v.store.state.pins, this.reopened);
   }
 
-  // A field here has the keyboard.
+  // An answer is half-written, or a field here has the keyboard (a window in the background has none).
   get typing() {
-    return [...this.forms.values()].some((f) => f.pinFocus != null);
+    return (this.list ?? []).some((q) => {
+      const form = openQuestion(q) && this.forms.get(q.id);
+      return form && (form.pinFocus != null || form.questions.some((x) => form.written.has(x.id) && form.otherText(x)));
+    });
   }
 
   // When the state changes (never while drawing: a field can't be made there).
