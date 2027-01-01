@@ -2378,6 +2378,7 @@ export default class HerdrChat extends View {
   answer(kind, value, cx, drawn = null) {
     const d = this.store.state.dialog;
     if (!d || (drawn != null && d.id !== drawn)) return;
+    this.dialog.answered = d.id;
     const kept = this.keptQuestion(d);
     if (kept) return this.answerKept(kept, kind, value, cx);
     let args;

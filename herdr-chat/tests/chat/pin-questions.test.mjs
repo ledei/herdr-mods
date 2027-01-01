@@ -61,7 +61,7 @@ class FakeTextareaState {
   set_auto_grow() {}
   set_rows() {}
   set_soft_wrap() {}
-  value() { return this._value; }
+  value() { if (this.released) throw new Error("read after release"); return this._value; }
   content() { return { text: this._value, tokens: this._tokens.map((t) => ({ range: { ...t.range }, token: { ...t.token } })) }; }
   tokens() { return this._tokens; }
   selected_range() { return { ...this._range }; }
@@ -733,6 +733,44 @@ test("pin questions: a text question takes the keyboard, but not from where the 
     shut.pinCard.close(mkcx());
     comes(shut, ask("port", kind), [left("a")]);
     assert.equal(shut.dialog.field.focused, true, "the pin is closed: nobody types there");
+  }
+});
+
+test("pin questions: a question that goes while its answer is being typed gives the next one no keyboard; an answered one does", async () => {
+  const ask = (id, kind) => q(id, { kind, questions: undefined, title: `${id}?` });
+  const plain = (id, method) => ({ id, method, title: `${id}?` }); // a question the pin doesn't keep
+  for (const kind of ["input", "editor"]) {
+    for (const [what, first, next, state] of [
+      ["kept in the pin", ask("port", kind), ask("host", kind), (r) => ({ dialog: dlg(r) })],
+      ["not kept", plain("port", kind), plain("host", kind), (r) => ({ dialog: r })],
+    ]) {
+      const kept = (...r) => (what === "not kept" ? [] : r);
+      for (const answer of [false, true]) {
+        const v = chat([]);
+        v.toComposer = 0;
+        v.dialog.focusComposer = () => v.toComposer++;
+        v.set(kept(first), state(first));
+        v.dialog.field.type("half");
+        if (answer) v.answer("submit", null, mkcx());
+        v.set(kept(next, { ...first, state: answer ? "answered" : "open" }), state(next));
+        assert.equal(v.dialog.id, "host");
+        assert.deepEqual([v.dialog.field.focused, v.toComposer], answer ? [true, 0] : [false, 1], `${kind}, ${what}, answered: ${answer}`);
+      }
+    }
+    // It left the pin's list too: its field can't be read any more.
+    const gone = chat([]);
+    const port = ask("port", kind);
+    gone.set([port], { dialog: dlg(port) });
+    gone.dialog.field.type("half");
+    const host = ask("host", kind);
+    gone.set([host], { dialog: dlg(host) });
+    assert.equal(gone.dialog.field.focused, false, `${kind}: left the list`);
+    // The same question, known to the pin a moment later: still the one being answered.
+    const late = chat([]);
+    late.set([], { dialog: dlg(port) });
+    late.dialog.field.type("h");
+    late.set([port], { dialog: dlg(port) });
+    assert.deepEqual([late.dialog.id, late.dialog.field.focused], ["port", true], `${kind}: the same question`);
   }
 });
 
