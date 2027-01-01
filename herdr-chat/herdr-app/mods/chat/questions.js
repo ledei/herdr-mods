@@ -75,7 +75,7 @@ export class QuestionsForm {
   }
 
   release() {
-    this.released = true; // its fields can't be read any more
+    this.left = this.typed(); // the fields can't be read any more
     for (const f of [...this.others.values(), ...this.pinned.values()]) f.release();
   }
 
@@ -271,9 +271,9 @@ export class QuestionsForm {
     return this.others.has(q.id) && i === this.optionCount(q);
   }
 
-  // Something stands in the field that has the keyboard.
+  // The person wrote own words in it.
   typed() {
-    return Boolean(this.others.get(this.otherFocus)?.value().trim());
+    return this.left ?? this.questions.some((q) => this.written.has(q.id) && Boolean(this.otherText(q)));
   }
 
   otherText(q) {
@@ -438,7 +438,7 @@ export class PinQuestions {
       const form = q.id !== not && (openQuestion(q) || was != null) && this.forms.get(q.id);
       if (!form) return false;
       if (form.pinFocus != null) return true;
-      return form.snapshot() !== was && form.questions.some((x) => form.written.has(x.id) && form.otherText(x));
+      return form.snapshot() !== was && form.typed();
     });
   }
 
@@ -491,7 +491,10 @@ export class PinQuestions {
   send(entries, cx) {
     const answers = entries.filter((e) => !this.busy.has(e.question));
     if (!answers.length) return;
-    for (const e of answers) this.busy.add(e.question);
+    for (const e of answers) {
+      this.busy.add(e.question);
+      this.v.dialog?.settle(e.question);
+    }
     cx.spawn(async (cx) => {
       try {
         const r = await this.v.req("pin_answer", { answers }, cx);
