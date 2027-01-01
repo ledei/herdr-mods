@@ -123,6 +123,8 @@ export function swarmPaths(appHome, swarmId) {
     board: path.join(dir, 'board.jsonl'),
     run: path.join(dir, 'run.json'),
     sideQuests: path.join(dir, 'side-quests.json'),
+    versions: path.join(dir, 'versions.json'),
+    versionsDir: path.join(dir, 'versions'), // the text of each: v<n>.md
     logsDir: path.join(dir, 'logs'),
     worktreesDir: path.join(dir, 'worktrees'),
   };
@@ -315,8 +317,11 @@ export function updateMembers(appHome, swarmId, change) {
 // and a pause must not end that way. { pause, limit, runs, starting, held, told }: `pause` as in side-quests.mjs, `limit` the
 // approved quota limit, `runs` the agents started since the approval, `starting` those being started now
 // ({ <name>: { at, pid, counts } }, `pid` the process that starts it), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
-// coordinator was last woken for.
-const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {} });
+// coordinator was last woken for. The open chat: `waiting` are the posts that wait for their receiver's turn to end
+// ([{ seq, to, more?, claim? }]), `handed` are the released posts that were handed over ("<seq>/<name>"),
+// `released` are the held posts of challengers that went to the others (the board is only added to), and `excusedChallengers`
+// those nobody waits for ([{ name, briefSeq, reason }]).
+const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {}, waiting: [], handed: [], released: [], excusedChallengers: [] });
 
 const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
 /** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
@@ -344,6 +349,19 @@ export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
 export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {
   mustExist(appHome, swarmId);
   writeJson(swarmPaths(appHome, swarmId).sideQuests, lists);
+});
+
+// ---- versions.json: the texts of the plan the team was sent (plan-versions.mjs) ----
+// Not in plan.json, because a session started before Herdr was updated saves that without fields it does not know.
+// { list: the versions, noes: [{ post, why }], excused: [{ n, name, briefSeq, reason }], kept: [{ file, sha, of, swap }] }, `kept` the
+// plan files that were replaced, `swap` while that is being done.
+export const readVersions = (appHome, swarmId) => ({ list: [], noes: [], excused: [], ...readWhole(swarmPaths(appHome, swarmId).versions, 'The saved versions of the plan') });
+/** The way to change versions.json: like updatePlan. */
+export const updateVersions = (appHome, swarmId, change) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  const versions = readVersions(appHome, swarmId);
+  if (change(versions) !== false) writeJson(swarmPaths(appHome, swarmId).versions, versions);
+  return versions;
 });
 
 export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
@@ -400,9 +418,13 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.as_person ? { as_person: true } : {}),
       ...(entryInput.decision ? { decision: entryInput.decision } : {}),
       ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
+      ...(entryInput.version ? { version: entryInput.version } : {}), // an answer about a version of the plan: { n, verdict, brief }
       ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
       ...(entryInput.answer ? { answer: true } : {}),
       ...(entryInput.findings ? { findings: entryInput.findings } : {}),
+      ...(entryInput.unnamed ? { unnamed: true } : {}), // its author named nobody, and the coordinator was added
+      ...(entryInput.also ? { also: entryInput.also } : {}), // the open chat: who gets it for information, besides `to`
+      ...(entryInput.held ? { held: true } : {}), // a challenger's, for the coordinator alone until run.json releases it
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
@@ -713,6 +735,7 @@ export function buildWorkerBrief({
   verdictRule = '',
   proofRule = '',
   findingsRule = '',
+  expertRule = '',
   lead = null,
 }) {
   const ownershipRule =
@@ -739,9 +762,10 @@ export function buildWorkerBrief({
     ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
     ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
     ...(findingsRule ? [`   - Your findings: ${findingsRule}.`] : []),
+    ...(expertRule ? [`   - ${expertRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
-    '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',
+    '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier in the person\'s window: look at a board headless, and read the approved designs in the Plan tab.',
     ...designsBriefLines(designs, questDir),
   ].join('\n'));
 }
@@ -766,12 +790,26 @@ export function oneModel(model) {
 
 /** True for a post that asks something of its readers: a message, brief or blocked post with a question or request. */
 export function postNeedsAction(p) {
+  if (p.version?.verdict === 'fine') return false; // nobody is woken for it, by the stall alarm neither
   const kind = p.kind || 'message';
   if (kind !== 'message' && kind !== 'brief' && kind !== 'blocked') return false;
   const text = String(p.text ?? '');
   if (/^\s*(VERIFIED|TOUCHED|DONE)\b/i.test(text)) return false;
   return kind === 'blocked' || kind === 'brief' || /\?|\b(please|pls|can you|could you|need|review|check|fix|run|add|take|handle|send|post|reply|confirm)\b/i.test(text);
 }
+
+/**
+ * The same for the open chat (rules 2), where thanks need no answer: a blocked post, a brief, or a message with a question
+ * mark, "please", "can you", "could you" or "needs you". What the person writes is judged by the older words, so that
+ * "fix step 3" counts. Of the answers about a version only a "change" needs one, in any words: the plan stops until the
+ * coordinator has acted on it.
+ */
+const asksInChat = (p) => {
+  if (p.version) return p.version.verdict === 'change';
+  if (p.as_person) return postNeedsAction(p);
+  return p.kind === 'blocked' || p.kind === 'brief'
+    || ((p.kind || 'message') === 'message' && /\?(?![\w=&/])|\b(please|can you|could you|needs? you)\b/i.test(p.text ?? ''));
+};
 
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
 /** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
@@ -791,7 +829,7 @@ export function heldAgents(appHome, why = 'person') {
 }
 
 /** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. `held`: from heldAgents, they wait for the person. */
-export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Map() }) {
+export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Map(), chat = null }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
 
@@ -805,10 +843,22 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   const gone = new Set(activeEntries.filter(([, m]) => m.terminal && Object.keys(liveMap).length && !isLiveTerm(liveMap[m.terminal])).map(([name]) => name));
   const stopped = [...gone].filter((name) => !posts.some((p) => p.from === name && ['done', 'review'].includes(p.kind) && p.seq > (members[name].briefSeq ?? 0)));
 
+  // `chat` is run.json in a rules 2 quest. There a post needs an answer only from whom it names, a challenger's held post
+  // only from the coordinator until it was handed to them, and nothing that still waits counts. Whoever has posted since
+  // has read past it (their own post moves lastReadSeq).
+  const due = (p, name) => {
+    if (!chat) return (name === 'coordinator' || Boolean(p.to?.includes(name))) && postNeedsAction(p);
+    // What an agent asks of nobody who can hear it (nobody by name, only the killed, itself) is for the coordinator.
+    const hears = (n) => n === 'coordinator' || (n !== p.from && members[n] && members[n].status !== 'killed');
+    const toIt = name === 'coordinator' ? p.held || p.to?.includes(name) || (Boolean(members[p.from]) && !p.to?.some(hears))
+      : p.to?.includes(name) && (!p.held || chat.handed.includes(`${p.seq}/${name}`));
+    return Boolean(toIt) && asksInChat(p) && ![...chat.waiting, ...chat.held].some((w) => w.seq === p.seq && w.to === name);
+  };
+
   const unaddressedSeqs = [];
   for (const p of posts) {
     if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
-    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall' || !postNeedsAction(p)) continue;
+    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall' || !due(p, 'coordinator')) continue;
     unaddressedSeqs.push(p.seq);
   }
 
@@ -819,8 +869,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     const seqs = [];
     for (const p of posts) {
       if (Number(p.seq) <= lastRead) continue;
-      if (p.from === name || p.kind === 'killed' || p.kind === 'stall' || !postNeedsAction(p)) continue;
-      if (Array.isArray(p.to) && p.to.includes(name)) seqs.push(p.seq);
+      if (p.from !== name && p.kind !== 'killed' && p.kind !== 'stall' && due(p, name)) seqs.push(p.seq);
     }
     if (seqs.length) unreadMentions[name] = seqs;
   }

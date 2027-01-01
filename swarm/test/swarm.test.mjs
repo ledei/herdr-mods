@@ -1122,9 +1122,9 @@ test('lock: what approve, propose, a post and the Council decide still holds whe
     'two posts at once cannot pass the cap together': async () => {
       const q = await questAtCouncil(['w1', 'w2']);
       const post = `await srv.callTool('swarm_post', { swarm_id: id, from: 'w1', to: ['w2'], text: 'more' });`;
-      for (let i = 0; i < 3; i++) await q.srv.callTool('swarm_post', { swarm_id: q.id, from: 'w1', to: ['w2'], text: 'more' });
+      for (let i = 0; i < 9; i++) await q.srv.callTool('swarm_post', { swarm_id: q.id, from: 'w1', to: ['w2'], text: 'more' });
       assert.deepEqual((await overlap(q, 'board.jsonl', post, post)).sort(), [0, 1]);
-      assert.equal(q.posts().filter((p) => p.from === 'w1').length, 4);
+      assert.equal(q.posts().filter((p) => p.from === 'w1').length, 10);
       return q;
     },
     'two swarm_council calls at once open one round': async () => {

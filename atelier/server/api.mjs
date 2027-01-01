@@ -3,7 +3,7 @@
 // since EventSource cannot send headers.
 import crypto from 'node:crypto';
 import { sendJson, readJson } from './http.mjs';
-import { fail } from './canvas.mjs';
+import { atomicWrite, fail } from './canvas.mjs';
 import { ops, kopia, summary } from './layout.mjs';
 import * as side from './sidecar.mjs';
 import { versions } from './versions.mjs';
@@ -21,22 +21,29 @@ import { mountRecord } from './record.mjs';
 import { mountMarkup } from './markup.mjs';
 import { createPauses } from './pause.mjs';
 import { mountMarks } from './marks.mjs';
+import { mountGo } from './go.mjs';
 import path from 'node:path';
 
+const EACH = ['draw', 'go', 'view', 'turn'];
 const SHELL_GRACE = 3000; // a shell that dropped its stream this recently counts as open (it is reconnecting)
 const tokenOk = (got, token) => typeof got === 'string' && got.length === token.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(token));
 
-export function createApi({ registry, token, origins }) {
+export function createApi({ registry, token, origins, markMs = 500 }) {
   const clients = new Set(); // {res, role, canvas}
-  const pending = new Map(); // cmd id → {res, timer, ids: Map(cmd id → the shell asked, or null for any), lost?}
+  const pending = new Map(); // cmd id → {res, timer, ids: Map(cmd id → the shell asked, or null for any), lost?, why?}
   let lastView = null, shellGone = 0, busy = 0, lastUsed = Date.now();
   // Home is where the registry lives (<home>/canvases.json); the boards origin is known once both listeners are up.
   const thumbs = createThumbs({ home: path.dirname(registry.file), boards: () => origins.boards, emit: (ev) => registry.emit('event', ev) });
   // Play, wait, state, logs and shots (T7). atelier-web, the native view, writes live snapshots under its own folder,
   // <HERDR_APP_HOME>/data/atelier-web, beside this home (<…>/data/atelier).
   const helperShots = path.join(path.dirname(path.dirname(registry.file)), 'atelier-web', 'shots');
-  const player = createPlay({ ask: (b) => ask(b), shellAlive: (id) => shellAlive(id), thumbs, helperShots });
+  const player = createPlay({ ask: (b) => ask(b), shellAlive: (id) => shellAlive(id), thumbs, helperShots, picture: (...a) => go.picture(...a) });
   const PLAY = { '/__agent/play': 'play', '/__agent/wait': 'wait', '/__agent/state': 'state', '/__agent/logs': 'logs', '/__agent/shot': 'shot' };
+
+  // The person's choices in the shell that go for every canvas, kept beside the registry: the native view forgets its own
+  // storage when it closes. Missing or broken: the defaults.
+  const settingsFile = path.join(path.dirname(registry.file), 'settings.json');
+  const settings = () => { try { return { tweaksOpen: JSON.parse(fs.readFileSync(settingsFile, 'utf8')).tweaksOpen === true }; } catch { return { tweaksOpen: false }; } };
 
   const sse = (ev) => `data: ${JSON.stringify(ev)}\n\n`;
   const broadcast = (ev) => {
@@ -50,12 +57,13 @@ export function createApi({ registry, token, origins }) {
   const shells = (id) => [...clients].filter((k) => k.role === 'shell' && (!id || !k.canvas || k.canvas === id));
   const shellAlive = (id) => shells(id).length > 0;
   const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive, onStop: (id) => marks.stopped(id),
-    mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: 500 })).body.result.mark ?? null; } catch { return null; } },
+    mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: markMs })).body.result.mark ?? null; } catch { return null; } },
     files: (id) => { const { dir } = registry.get(id), h = crypto.createHash('sha256'); for (const f of fs.readdirSync(dir).sort()) if (f === 'canvas.json' || f.endsWith('.dc.html')) h.update(`${f}\0`).update(fs.readFileSync(path.join(dir, f))); return h.digest('hex'); } });
   const comments = mountComments({ registry, broadcast, shellAlive });
   const marks = mountMarks({ registry, ask: (b) => ask(b), shellAlive, broadcast, pauses });
   // T9 variant groups and versions, T10 element edits, T11 Tweaks: each answers its own routes, as comments does.
-  const mounted = [comments, marks, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
+  const go = mountGo({ registry, ask: (b) => ask(b), shellAlive, pauses });
+  const mounted = [comments, marks, go, mountGroups({ registry, broadcast, shellAlive, go }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
     mountRecord({ registry, ask: (b) => ask(b), shellAlive, thumbs, helperShots }), mountMarkup({ registry, ask: (b) => ask(b), shellAlive, thumbs, player })]; // T12
 
   const canvasOf = (ref) => registry.get(ref) || fail(404, 'unknown canvas: open it first with POST /__atelier/open {path}');
@@ -78,9 +86,11 @@ export function createApi({ registry, token, origins }) {
     for (const id of p.ids.keys()) pending.delete(id);
     sendJson(p.res, status, body);
   }
-  /** One view did not do it: the call fails when no other is left. 504 when one never said, so it may have done it. */
-  function without(id, p, error) {
-    if (p.ids.size === 1) return settle(p, p.lost ? 504 : 502, { id, error });
+  /** One view did not do it: the call fails when no other is left, with the reason of one that is on screen. 504 when one
+   *  never said, so it may have done it. */
+  function without(id, p, error, hidden) {
+    if (!hidden || !p.why) p.why = error;
+    if (p.ids.size === 1) return settle(p, p.lost ? 504 : 502, { id, error: p.why });
     p.ids.delete(id);
     pending.delete(id);
   }
@@ -96,8 +106,9 @@ export function createApi({ registry, token, origins }) {
     }
     const id = crypto.randomUUID();
     const ms = Math.min(Math.max(Number.isFinite(b.timeoutMs) ? b.timeoutMs : 15000, 1), 60000);
-    // The first answer counts. A draw goes to each view under its own id: one on another page refuses, and another may draw.
-    const ids = b.op === 'draw' ? new Map(shells(c?.id).map((k) => [crypto.randomUUID(), k])) : new Map([[id, null]]);
+    // The first answer counts. These go to each view under its own id: one on another page or off the screen refuses, and
+    // another may do it.
+    const ids = EACH.includes(b.op) ? new Map(shells(c?.id).map((k) => [crypto.randomUUID(), k])) : new Map([[id, null]]);
     const p = { res, ids, timer: setTimeout(() => settle(p, 504, { error: 'timeout', id }), ms) };
     for (const i of ids.keys()) pending.set(i, p);
     res.on('close', () => { if (!res.writableEnded) { clearTimeout(p.timer); for (const i of ids.keys()) pending.delete(i); } });
@@ -150,7 +161,7 @@ export function createApi({ registry, token, origins }) {
   function result(res, b) {
     const p = pending.get(b.id);
     if (!p) return sendJson(res, 404, { error: 'no pending command with that id' });
-    if (b.error !== undefined) without(b.id, p, String(b.error).slice(0, 2000));
+    if (b.error !== undefined) without(b.id, p, String(b.error).slice(0, 2000), b.hidden === true);
     else settle(p, 200, { id: b.id, result: b.result ?? null });
     sendJson(res, 200, { ok: true });
   }
@@ -177,6 +188,14 @@ export function createApi({ registry, token, origins }) {
       const b = await body(), c = canvasOf(b.canvas);
       lastView = c.id;
       return c.locked(() => side.writeView(c, b));
+    }
+    if (p === '/__atelier/settings' && m === 'GET') return settings();
+    if (p === '/__atelier/settings' && m === 'POST') {
+      const { tweaksOpen } = await body();
+      if (typeof tweaksOpen !== 'boolean') fail(400, 'tweaksOpen must be true or false');
+      atomicWrite(settingsFile, JSON.stringify({ tweaksOpen }));
+      broadcast({ type: 'settings', tweaksOpen });
+      return { tweaksOpen };
     }
     if (p === '/__agent/view' && m === 'GET') return view(url);
     if (p === '/__atelier/canvas' && m === 'GET') return summary(canvasOf(q('canvas'))); // the shell's: no reference pages written
@@ -212,7 +231,7 @@ export function createApi({ registry, token, origins }) {
       registry.emit('event', { type: 'context-taken', canvas: c.id, ids });
       return { ok: true, ids };
     }
-    if (Object.hasOwn(PLAY, p)) return player[PLAY[p]](c, b, req.step); // not under the canvas lock: they write nothing it guards, and take seconds
+    if (Object.hasOwn(PLAY, p)) return player[PLAY[p]](c, b, req.step, go.who(req)); // not under the canvas lock: they write nothing it guards, and take seconds
     const posts = {
       '/__agent/comments': () => side.createComment(c, b),
       '/__agent/reply': () => side.replyComment(c, b),
@@ -240,6 +259,7 @@ export function createApi({ registry, token, origins }) {
     const b = req.method === 'POST' ? await readJson(req) : {}, ref = req.method === 'POST' ? b.canvas : url.searchParams.get('canvas'); // as the routes read it
     if (url.pathname === '/__agent/cmd' && b.op === 'play' && b.args?.steps?.length > 1) fail(400, 'one step at a time here; /__agent/play takes a list');
     if (url.pathname === '/__agent/cmd' && b.op === 'draw') fail(400, 'draw with /__agent/marks, which checks the marks');
+    if (url.pathname === '/__agent/cmd' && ['go', 'view', 'turn'].includes(b.op)) fail(400, 'move the view with /__agent/go, and take a picture of it with /__agent/shot, view true: they ask whether you may');
     // A command that names no canvas goes to every open one.
     const ids = ref ? [registry.get(ref)?.id] : url.pathname === '/__agent/cmd' ? shells().map((k) => k.canvas) : [];
     for (const id of new Set(ids.filter(Boolean))) req.step = await pauses.gate(id, req.headers['x-herdr-terminal'] || null, req.method, url.pathname, b);

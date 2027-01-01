@@ -55,6 +55,24 @@ export function writeAskFile(appHome, req, filed = req.at ?? Date.now()) {
   return target;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A width request (width.js) and panel-header's answer to it, null when nobody took it, or {lost} when it was taken and
+ *  never answered (the panel was reloaded). panel-header takes the request within `ack` ms (and says so: {waiting}), and answers within `ms`, also when it waits for the person. Nothing is left behind. */
+export async function askSize(appHome, req, { ack = 6000, ms = 20000 } = {}) {
+  const ref = crypto.randomBytes(8).toString("hex"), dir = path.join(appHome, "data", "panel", "size"), file = path.join(dir, `${ref}.json`);
+  try { for (const n of fs.readdirSync(dir)) if (Date.now() - fs.statSync(path.join(dir, n)).mtimeMs > 60000) fs.rmSync(path.join(dir, n), { force: true }); } catch { /* none yet */ }
+  const ask = writeAskFile(appHome, { op: "size", ...req, ref, at: Date.now() }), start = Date.now();
+  let taken = false;
+  try {
+    for (; Date.now() - start < (taken ? ms : ack); await sleep(25)) {
+      const a = readJson(file);
+      if (a && "ok" in a) return a;
+      taken ||= Boolean(a);
+    }
+    return taken ? { lost: true } : null;
+  } finally { for (const f of [ask, file]) fs.rmSync(f, { force: true }); }
+}
+
 const filed = new Map(); // "<terminal>|<kind>" -> when this process last filed a take for it
 const REFILE_MS = 10000;
 /** Acting in the person's Simulator is a drive: file a take when the map lists none for this agent (banner, row, log),

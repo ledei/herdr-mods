@@ -98,7 +98,7 @@ test("parseSessionFile streams >32 MiB Claude JSONL without exceeding memory cap
       sessionId: "big-claude-session",
       cwd: tmp,
       timestamp: "2026-12-16T10:01:00Z",
-      message: { role: "user", content: "<hc>t35 k-kids-studio hit an error</hc>" },
+      message: { role: "user", content: "<hc>t35 k-shop-studio hit an error</hc>" },
     }));
     lines.push(JSON.stringify({
       type: "assistant",

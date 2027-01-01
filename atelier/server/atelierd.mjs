@@ -83,7 +83,7 @@ async function listenAll(home, opts) {
   const registry = new Registry(home);
   let ui, boards;
   const origins = {};
-  const api = createApi({ registry, token, origins });
+  const api = createApi({ registry, token, origins, markMs: opts.markMs }); // how long a board has to answer mark
 
   const uiServer = await listen((req, res) => {
     if (!hostOk(req, ui)) return send(res, 403, 'Forbidden host');

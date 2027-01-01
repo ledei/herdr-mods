@@ -16,6 +16,19 @@ export function showChat(boxes, swarmId) {
   return { boxes: { ...boxes, [swarmId]: { ...box, hidden: false } }, restore: box.scroll };
 }
 export const isHidden = (boxes, swarmId) => Boolean(boxes?.[swarmId]?.hidden);
+
+/**
+ * The part above the chat (Studio, Plan or Tabs), kept beside the chats under a key that no quest has: one height for all
+ * three and for every quest, and the quests where it is hidden. Only one side is away at a time: a hidden chat wins.
+ */
+const STAGE = "#stage", STAGE_PT = 380, STAGE_MIN = 150, CHAT_MIN = 120;
+export const stageHeight = (boxes) => (Number.isFinite(boxes?.[STAGE]?.height) ? Math.max(STAGE_MIN, boxes[STAGE].height) : STAGE_PT);
+export const stageHidden = (boxes, swarmId) => Boolean(boxes?.[STAGE]?.hidden?.[swarmId]) && !isHidden(boxes, swarmId);
+export const setStageHeight = (boxes, height) => ({ ...boxes, [STAGE]: { ...boxes[STAGE], height } });
+export const hideStage = (boxes, swarmId, hidden) => ({ ...boxes, [STAGE]: { ...boxes[STAGE], hidden: { ...boxes[STAGE]?.hidden, [swarmId]: hidden } } });
+/** The height the line may have: the part above keeps 150, the chat 120 of the `chat` points it has while that part is `stage` high. */
+export const stageFit = (height, stage, chat) => Math.round(Math.max(STAGE_MIN, Math.min(stage + chat - CHAT_MIN, height)));
+
 /** Posts that arrived while the chat was hidden (not from the person). */
 export function unreadCount(boxes, swarmId, posts) {
   const box = boxes?.[swarmId];
@@ -69,11 +82,28 @@ export function mentionsIn(text, names) {
 /** The post text sent: an @ prefix for the chip's agent (or @all), unless the text already names it (or, with no chip, any agent). */
 export function postText(raw, chip, names = []) {
   const text = String(raw || "").trim();
+  if (text.startsWith("@coordinator switch @")) return text; // a switch counts only as the whole message
   const t = wakeTarget(chip);
   const named = mentionsIn(text, names);
   if (t === "all") return named.length ? text : `@all ${text}`;
   return named.includes(t) ? text : `@${t} ${text}`;
 }
+
+export const EXPLAIN = "Explain this"; // what is asked when no words are typed
+const MOST_QUOTED = 1500; // the coordinator has the plan: a long part is named and begun
+/**
+ * The post that asks about parts of the plan: [{ head, text }], and what the person typed. Words of the plan are never
+ * their answer to a question or a switch: each line begins with ">", and "#12 no" is parted, for a no counts anywhere.
+ */
+export function quoteText(quotes, typed) {
+  const told = ({ head, text }) => {
+    const lines = (text.length > MOST_QUOTED ? `${text.slice(0, MOST_QUOTED)} [...]` : text).split(/\r\n|[\r\n\u2028\u2029]/);
+    return [`About "${head}" in the plan:`, ...lines.map((l) => `> ${l}`.trimEnd())].join("\n").replace(/#(?=\d+(?:[\s:,.*]{1,5}(?:yes|no|ja|nej)(?![\p{L}\p{N}])|[\s:,.*]*$))/giu, "# ");
+  };
+  return [...quotes.map(told), typed || EXPLAIN].join("\n\n");
+}
+/** A post that only asks to have a part explained. */
+export const onlyExplain = (text) => /^About "[^]*" in the plan:\n> /.test(text) && text.endsWith(`\n\n${EXPLAIN}`);
 
 /** The speech bubble over an agent right now, or null: an errand in its talk phase, or a desk bubble (no walk possible). */
 export function bubbleOf(a) {

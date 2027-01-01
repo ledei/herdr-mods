@@ -419,11 +419,11 @@ test("startup safety and liveSessions pruning", () => {
 
 test("resolveTarget maps terminal to exact space/session and rejects unknown terminals", () => {
   const sp = [
-    { id: "s-wellr", tabs: [{ id: "tb-wellr" }] },
+    { id: "s-work", tabs: [{ id: "tb-work" }] },
     { id: "s-home", tabs: [{ id: "tb-home" }] },
   ];
   const pn = [
-    { terminal: "t79", tab: "tb-wellr" },
+    { terminal: "t79", tab: "tb-work" },
     { terminal: "t77", tab: "tb-home" },
   ];
   assert.deepEqual(resolveTarget({ terminal: "t77" }, sp, pn), { targetSpace: "s-home", targetSession: "tb-home", invalid: false });
@@ -435,18 +435,18 @@ test("resolveTarget maps terminal to exact space/session and rejects unknown ter
 });
 
 test("session-targeted ask guards background agents from hijacking the focused tab and passes openCanvas", () => {
-  // User is currently looking at s-wellr / tb-wellr with Browser open
-  let r = record({}, slook("s-wellr", "tb-wellr", true, "browser", 0, ["tb-wellr"]));
+  // User is currently looking at s-work / tb-work with Browser open
+  let r = record({}, slook("s-work", "tb-work", true, "browser", 0, ["tb-work"]));
 
   // Background agent on s-home / tb-home opens Atelier with a canvas path
   const q = ask(
     r.mem,
     { op: "open", id: "atelier", canvas: "/tmp/design/project", targetSpace: "s-home", targetSession: "tb-home", at: 50 },
-    slook("s-wellr", "tb-wellr", true, "browser", 50, ["tb-wellr"]),
+    slook("s-work", "tb-work", true, "browser", 50, ["tb-work"]),
   );
-  // MUST emit zero live window cmds (never hijacks s-wellr)
+  // MUST emit zero live window cmds (never hijacks s-work)
   assert.deepEqual(q.cmds, []);
-  assert.equal(q.mem.tabs["s-wellr"].sessions["tb-wellr"].active, "browser:1");
+  assert.equal(q.mem.tabs["s-work"].sessions["tb-work"].active, "browser:1");
   assert.equal(q.mem.tabs["s-home"].sessions["tb-home"].shown, true);
   assert.equal(q.mem.tabs["s-home"].sessions["tb-home"].active, "atelier:2");
   assert.deepEqual(q.mem.openCanvas, { tab: "atelier:2", path: "/tmp/design/project", at: 50 });

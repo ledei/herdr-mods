@@ -672,7 +672,7 @@ test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm s
     const userWtId = "55555555-5555-4555-8555-555555555555";
 
     writeAgy(coordId, [
-      { type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm Continue the Ashsa run as overseer\n</USER_REQUEST>" },
+      { type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm Continue the Demo run as overseer\n</USER_REQUEST>" },
     ]);
     writeFile(
       path.join(brainRoot, coordId, ".system_generated", "swarm", "members.json"),
@@ -691,7 +691,7 @@ test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm s
     ]);
     writeAgy(sliceId, [
       { type: "USER_INPUT", content: "<USER_REQUEST>\n/thinking high\n</USER_REQUEST>" },
-      { type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm Read ~/.nova/home/projects/ashsa/plans/K12.md\n</USER_REQUEST>" },
+      { type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm Read ~/.nova/home/projects/demo/plans/K1.md\n</USER_REQUEST>" },
     ]);
     writeAgy(userWtId, [
       { type: "USER_INPUT", content: "<USER_REQUEST>\nRefactor auth middleware\n</USER_REQUEST>" },
@@ -748,13 +748,13 @@ test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm s
       const ins = db.prepare(
         "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, ?)",
       );
-      ins.run(coordId, "Ashsa Recovery Overseer", JSON.stringify([`file://${fakeHome}/Documents/app`]), "", 0);
+      ins.run(coordId, "Demo Recovery Overseer", JSON.stringify([`file://${fakeHome}/Documents/app`]), "", 0);
       ins.run(headlessId, "", JSON.stringify(["file:///private/var/folders/xk/tmp-eval"]), "", 0);
       ins.run(nestedId, "Nested Worker", JSON.stringify([`file://${fakeHome}`]), coordId, 1);
       db.close();
 
       const withDb = new Map(indexSessions({ homeDir: fakeHome, appHome }).map((s) => [s.sessionId, s]));
-      assert.equal(withDb.get(coordId)?.title, "Ashsa Recovery Overseer");
+      assert.equal(withDb.get(coordId)?.title, "Demo Recovery Overseer");
       assert.equal(Boolean(withDb.get(coordId)?.isSubsession), false);
       assert.equal(withDb.get(headlessId)?.isSubsession, true, "untitled headless eval in conversation_summaries.db is hidden");
       assert.equal(withDb.get(nestedId)?.isSubsession, true, "nested parent conversation in conversation_summaries.db is hidden");

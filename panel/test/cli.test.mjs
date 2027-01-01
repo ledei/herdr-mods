@@ -53,7 +53,8 @@ test("take, release: allowed takes write one file each; two at once leave two fi
   const b = runCli(["take", "simulator", "--home", h], { HC_TERMINAL_ID: "t22" });
   assert.equal(a.code, 0); assert.equal(b.code, 0);
   assert.equal(asks(h).length, 2);
-  const first = JSON.parse(fs.readFileSync(path.join(h, "data", "panel", "ask", asks(h)[0]), "utf8"));
+  // Two takes in the same millisecond sort by chance, so find the browser's by its id.
+  const first = asks(h).map((n) => JSON.parse(fs.readFileSync(path.join(h, "data", "panel", "ask", n), "utf8"))).find((r) => r.id === "browser");
   assert.deepEqual({ op: first.op, id: first.id, by: first.by, name: first.name, quest: first.quest, role: first.role, why: first.why },
     { op: "take", id: "browser", by: "t21", name: "fe-dev", quest: "gate", role: "worker", why: "checking export" });
   assert.equal(runCli(["release", "browser:1", "--home", h], { HC_TERMINAL_ID: "t21" }).code, 0);
@@ -69,7 +70,7 @@ test("take needs an agent in a quest; release needs a tab", () => {
 
 test("list prints this quest's tabs from the mirror", () => {
   const h = home();
-  mirror(h, take(emptyOwners(), { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate", tabId: "browser:1", kind: "browser", label: "Wellr: Admin" }, Date.now()).owners);
+  mirror(h, take(emptyOwners(), { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate", tabId: "browser:1", kind: "browser", label: "Example: Admin" }, Date.now()).owners);
   const out = JSON.parse(runCli(["list", "--home", h], { HC_TERMINAL_ID: "t21" }).out);
   assert.equal(out.quest, "gate");
   assert.deepEqual(out.inUse.map((r) => [r.agent, r.mode]), [["fe-dev", "driving yours"]]);

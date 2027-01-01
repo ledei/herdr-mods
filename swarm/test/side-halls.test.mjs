@@ -542,7 +542,7 @@ const MOCKS = {
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = async (cmd, args) => { if (globalThis.__exec) return globalThis.__exec(cmd, args); globalThis.__ran.push(args); return globalThis.__answer; };
     export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => globalThis.__command?.() ?? new Promise(no);
-    export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
+    export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async (f) => globalThis.__files?.[f] ?? null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
     export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => globalThis.__watch?.() ?? new Promise(no);`,
 };
@@ -694,7 +694,7 @@ test("panel: what an older session dropped and was put back is said in one line"
   assert.equal(byId(open().show(snap(undefined)), "plan-put-back"), null);
 }));
 
-test("panel: Close without saving shows only when the copy failed, is never first, and sends withoutRecord, never force", () => panel(async (open) => {
+test("panel: Close without saving shows only when the copy failed, is never first, and sends withoutRecord, never force", () => panel((open) => clock(async (later) => {
   const done = Object.fromEntries(Object.entries(TEAM()).map(([n, m]) => [n, { ...m, status: "killed" }]));
   const posts = Object.keys(done).map((n, i) => ({ seq: i + 1, from: n, kind: "done", text: "in", ts: 1 }));
   const p = open(), quest = snap(undefined, { members: done, posts, plan: { stage: "keep" } });
@@ -702,26 +702,30 @@ test("panel: Close without saving shows only when the copy failed, is never firs
   let tree = p.show(quest);
   assert.equal(byId(tree, "close-without-saving"), null);
   globalThis.__answer = answer({ ok: false, error: "Refusing to kill @t1: uncommitted changes." });
+  later(1);
   tree = await p.press(tree, "wrapup-stop");
   assert.equal(byId(tree, "close-without-saving"), null, "refused for another reason: the words and no such button");
   globalThis.__answer = answer({ ok: false, error: "Not closed: report.md could not be saved.", noRecord: true });
+  later(1);
   tree = await p.press(tree, "wrapup-stop");
   assert.match(textOf(byId(tree, "not-closed")), /Not closed: report\.md could not be saved\./);
   const buttons = ids(byId(tree, "not-closed")).filter((id) => id.startsWith("close-"));
   assert.deepEqual(buttons, ["close-again", "close-without-saving"]);
   globalThis.__answer = answer({ ok: true, data: { removed: true, notSaved: "report.md could not be saved" } });
+  later(1);
   await p.press(tree, "close-without-saving");
   assert.deepEqual(sent(), { swarm_id: "q1", name: "all", withoutRecord: true });
   assert.equal(globalThis.__toasts.at(-1).body, "Not saved: report.md could not be saved");
   globalThis.__answer = answer({ ok: true, data: { removed: true, record: { dir: "/notes/quests/q1" } } });
   tree = p.show(quest);
+  later(1);
   await p.press(tree, "wrapup-stop");
   assert.deepEqual(sent(), { swarm_id: "q1", name: "all" });
   assert.equal(globalThis.__toasts.at(-1).body, "Records saved in /notes/quests/q1");
   // The quest pill's failed copy arrives through shared state, also when not everyone is done.
   globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: no folder takes the copy." };
   assert.ok(byId(open().show(snap(undefined)), "close-without-saving"));
-}));
+})));
 
 test("panel: a coordinator that reports comes to the map, the orchestrator walks to it, and both go back", () => panel(async (open) => {
   const p = open();
@@ -940,7 +944,7 @@ test("panel: a paused quest with damaged lists shows both, and offers Resume", (
   assert.deepEqual(globalThis.__ran.at(-1), ["resume", "q1", "--seen", "you"]);
 }));
 
-test("panel: a refused Close without saving keeps the card and shows the reason on it", () => panel(async (open) => {
+test("panel: a refused Close without saving keeps the card and shows the reason on it", () => panel((open) => clock(async (later) => {
   for (const from of ["panel", "pill"]) {
     globalThis.__shared = {};
     const p = open(), quest = snap(undefined);
@@ -954,6 +958,7 @@ test("panel: a refused Close without saving keeps the card and shows the reason 
       tree = p.view.render(p.cx);
     }
     globalThis.__answer = answer({ ok: false, error: "@t1 was not stopped: it has uncommitted changes." });
+    later(1);
     tree = await p.press(tree, "close-without-saving");
     assert.match(textOf(byId(tree, "not-closed")), /uncommitted changes/, `${from}: the reason stays on the card`);
     assert.equal(byId(tree, "close-without-saving"), null, "without the mark there is no such button");
@@ -961,10 +966,11 @@ test("panel: a refused Close without saving keeps the card and shows the reason 
     globalThis.__answer = OK;
     tree = p.show(quest);
     assert.match(textOf(byId(tree, "not-closed")), /uncommitted changes/, "the next poll leaves it");
+    later(1);
     tree = await p.press(tree, "close-again");
     assert.equal(byId(tree, "not-closed"), null, `${from}: gone once it closed`);
   }
-}));
+})));
 
 test("no step blinks while nobody in that side quest works", () => {
   assert.equal(screens({ sideQuests: [quest({ working: 0 })] }, WHO).bars.filter((b) => b.blink).length, 0);
@@ -1650,21 +1656,164 @@ test("a step stopped by swarm_decide reads as stopped and holds nothing, until i
   assert.deepEqual([whole.steps, whole.done, whole.complete], [["done", "stopped"], 1, true]);
 });
 
-test("the panel's plan list says Stopped for a stopped step, with no tick", () => panel(async (open) => {
-  const { view } = open();
-  const colors = new Proxy({}, { get: () => "#000000" });
-  const tree = view.renderPlanPopover({ allNodes: [] }, colors, { steps: [{ id: "step-1", title: "Part 1", status: "stopped", owner: null }], doneCount: 0, totalCount: 1, pct: 0 });
-  const said = [], paints = [];
-  const dig = (x) => {
-    if (typeof x === "string") return void said.push(x);
-    if (!x?.__node) return;
-    x.__node.calls.forEach((c) => { if (c[0] === "bg") paints.push(c[1]); c.slice(1).forEach(dig); });
-    x.__node.children.forEach(dig);
+/** The step list as the PLAN button opens it. A popover's content is an argument, not a child. */
+const stepList = (view, tree) => all(tree).find((n) => n.id === "plan-popover").calls.find((c) => c[0] === "content")[1];
+const LANE = (state, agent = null) => ({ state, agent, at: null });
+const RECORD = () => ({ quests: [{ id: "s1", name: "The house", after: [] }], tasks: [
+  { id: "1", name: "Walls", quest: "s1", after: [], rounds: 0, lanes: { builder: LANE("running", "bo"), checker: LANE("todo") } },
+  { id: "2", name: "Roof", quest: "s1", after: ["1"], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } }] });
+const STEPS = (over = {}, bo = {}) => ({ ok: true, swarms: [], availableProviders: ["claude"], selected: { swarmId: "q1", source: "herdr-swarm", readOnly: false, plan: { title: "Big", stage: "forge", rules: 1, sideQuests: true },
+  members: { bo: { ...member("bo", "worker"), live: { state: "live", status: "working" }, ...bo } }, posts: [], planSteps: [{ id: "1", title: "Walls", workers: ["bo"] }, { id: "2", title: "Roof", workers: [] }], record: RECORD(), recordRead: true, ...over } });
+
+test("the panel's step list says Stopped for a stopped step, with no tick, and counts it nowhere", () => panel(async (open) => {
+  const { view, show } = open();
+  view.stepsOpen = true;
+  const stop = { seq: 4, ts: 4, from: "coordinator", to: [], kind: "decision", text: "", decision: { kind: "stopped", step: 1, what: "x", why: "left out" } };
+  const selected = { ...STEPS().selected, posts: [stop], members: { bo: { ...member("bo", "worker", "waiting"), briefSeq: 1 } } };
+  selected.record.tasks[0].lanes = { builder: LANE("done"), checker: LANE("done") };
+  const tree = show({ ...STEPS(), selected }), list = stepList(view, tree), said = textOf(list.__node);
+  assert.match(said, /Stopped: left out/);
+  assert.ok(!said.includes("✓") && !/\bDone\b/.test(said), said);
+  assert.match(said, /0 of 2 done/);
+  assert.ok(all(list).some((n) => label(n) === "Stopped"), "its mark says so too");
+  // The PLAN button: the same count, and its part of the bar is the stopped grey, not the waiting one.
+  const trigger = all(tree).find((n) => n.id === "plan-popover").calls.find((c) => c[0] === "trigger")[1];
+  assert.match(textOf(trigger.__node), /0\/2/);
+  assert.deepEqual(byId(trigger, "seg-0").calls.find((c) => c[0] === "bg"), ["bg", "#71717a"]);
+  assert.match(textOf(byId(tree, "toggle-steps")), /Plan 0\/2 steps/);
+}));
+
+test("the step list is made only while it is open, and a group folds and opens", () => panel(async (open) => {
+  const { view, show, cx } = open();
+  assert.equal(all(stepList(view, show(STEPS()))).length, 1, "closed: nothing in it");
+  view.stepsOpen = true;
+  const list = () => stepList(view, view.render(cx));
+  assert.match(textOf(list().__node), /Walls.*Read|Walls.*Build.*Test.*@bo builds it.*Roof.*Waits for step 1/);
+  assert.equal(label(byId(list(), "steps-g-s1")), "The house, 0 of 2, open");
+  byId(list(), "steps-g-s1").handlers.click({}, cx);
+  assert.equal(label(byId(list(), "steps-g-s1")), "The house, 0 of 2, closed");
+  assert.ok(!textOf(list().__node).includes("Walls"));
+}));
+
+test("Answer and Resume in the step list", () => panel(async (open) => {
+  const { view, show, cx, press } = open();
+  view.stepsOpen = true;
+  const opened = [];
+  view.openMemberChat = (who) => opened.push(who);
+  let list = stepList(view, show(STEPS({}, { dialog: { title: "Run a command?" } })));
+  assert.match(textOf(byId(list, "steps-ask")), /bo asks you: Run a command\?/);
+  byId(list, "steps-act").handlers.click({}, cx);
+  assert.deepEqual([opened.map((w) => [w.name, w.terminal, w.provider]), view.stepsOpen], [[["bo", "t-bo", "claude"]], false]);
+  // A question of the quest: its post in the feed, opened, whatever the feed was filtered on.
+  view.stepsOpen = true;
+  view.filter = "bo";
+  const ask = { seq: 6, ts: 6, from: "coordinator", to: [], kind: "decision", text: "", decision: { kind: "ask", what: "Two more rounds?", reopens: { quest: "s1" } } };
+  list = stepList(view, show(STEPS({ posts: [ask] })));
+  byId(list, "steps-act").handlers.click({}, cx);
+  assert.deepEqual([view.filter, view.expandedPosts.has(6), opened.length], ["all", true, 1]);
+  // Resume says whose pause it saw, and a refusal stands beside it in full.
+  view.stepsOpen = true;
+  list = stepList(view, show(STEPS({ hallView: { sideQuests: [], paused: { by: "quota", finishing: [] } } })));
+  globalThis.__answer = answer({ ok: false, error: "The limit is still reached." });
+  globalThis.__ran.length = 0;
+  await press(list, "steps-act");
+  assert.deepEqual(globalThis.__ran[0], ["resume", "q1", "--seen", "quota"]);
+  assert.equal(textOf(byId(stepList(view, view.render(cx)), "steps-error")), "The limit is still reached.");
+}));
+
+test("Answer to a question of the quest brings it into view, also in a folded feed", () => panel(async (open) => {
+  const { view, show, cx } = open(), to = [];
+  view.feedScroll = { scroll_to_item: (i) => to.push(i), offset: () => ({ y: 0 }), content_size: () => ({ height: 900 }), viewport_size: () => ({ height: 100 }) };
+  const at = (seq, over = {}) => ({ seq, ts: seq, from: "bo", to: [], kind: "message", text: `Post ${seq}`, ...over });
+  const ask = at(6, { from: "coordinator", kind: "decision", decision: { kind: "ask", what: "Two more rounds?", reopens: { quest: "s1" } } });
+  const snapshot = STEPS({ posts: [at(4), at(5), ask, ...Array.from({ length: 12 }, (_, i) => at(7 + i))] });
+  for (const folded of [false, true]) {
+    view.stepsOpen = true;
+    show(snapshot);
+    if (folded) view.toggleChat(view.viewState(), cx);
+    const list = stepList(view, view.render(cx));
+    to.length = 0;
+    byId(list, "steps-act").handlers.click({}, cx);
+    const drawn = byId(view.render(cx), "swarm-board-feed").children.map((c) => c.__node.id);
+    assert.equal(drawn[to.at(-1)], "post-6", `folded ${folded}: the row it is drawn on, and nothing scrolls past it`);
+  }
+}));
+
+test("in a narrow panel a button goes below its words, never beside a squeezed line", () => panel(async (open) => {
+  const { view, show } = open(), record = RECORD();
+  record.quests.push({ id: "s2", name: "The garden", after: [] });
+  record.tasks.push({ id: "3", name: "Path", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } }, { id: "4", name: "Tree", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } });
+  view.stepsOpen = true;
+  const list = stepList(view, show(STEPS({ record, planSteps: null, hallView: { sideQuests: ["s1", "s2"].map((id) => ({ id, paused: { by: "you", finishing: [] } })) }, members: { bo: { ...member("bo", "worker"), live: { state: "live", status: "idle" } } } })));
+  for (const id of ["steps-ask", "steps-head-s2"]) {
+    const line = byId(list, id), words = line.children[0].__node;
+    assert.ok(line.calls.some((c) => c[0] === "flex_wrap"), id);
+    assert.ok(words.calls.find((c) => c[0] === "min_w")[1] >= 130, `${id}: its words keep room`);
+  }
+}));
+
+test("a paused side quest under PLAN: Resume at its heading or in the bar names it and resumes only that one", () => panel(async (open) => {
+  const { view, show, cx, press } = open();
+  const record = RECORD();
+  record.quests.push({ id: "s2", name: "The garden", after: [] });
+  record.tasks.push({ id: "3", name: "Path", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("running", "cy"), checker: LANE("todo") } }, { id: "4", name: "Tree", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } });
+  const at = (cy) => STEPS({ record, planSteps: null, hallView: { sideQuests: [{ id: "s1", name: "The house", state: "working", paused: { by: "you", finishing: [] } }] }, members: { bo: { ...member("bo", "worker"), live: { state: "live", status: "idle" } }, cy: { ...member("cy", "worker"), live: { state: "live", status: cy } } } });
+  view.stepsOpen = true;
+  for (const [cy, id] of [["working", "steps-resume-s1"], ["idle", "steps-act"]]) {
+    const list = stepList(view, show(at(cy)));
+    assert.equal(label(byId(list, id)), "Resume The house");
+    globalThis.__ran.length = 0;
+    await press(list, id);
+    assert.deepEqual(globalThis.__ran[0], ["resume", "q1", "s1", "--seen", "you"], cy);
+  }
+  // A refusal of the one at the heading is said too.
+  globalThis.__answer = answer({ ok: false, error: "It is not paused." });
+  await press(stepList(view, show(at("working"))), "steps-resume-s1");
+  assert.equal(textOf(byId(stepList(view, view.render(cx)), "steps-error")), "It is not paused.");
+}));
+
+test("under PLAN: a pause beside something red, and why a side quest stopped", () => panel(async (open) => {
+  const { view, show, press } = open();
+  view.stepsOpen = true;
+  const record = RECORD();
+  record.quests[0].stopped = { why: "there is no phone" };
+  record.tasks[0].rounds = 3;
+  const list = stepList(view, show(STEPS({ record, posts: [{ seq: 6, ts: 6, from: "coordinator", to: [], kind: "decision", text: "x", decision: { kind: "ask", what: "New fix rounds?", reopens: { quest: "s1" } } }], hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } })));
+  assert.match(textOf(list.__node), /A question for you: New fix rounds\?.*Paused.*there is no phone/);
+  await press(list, "steps-pause");
+  assert.deepEqual(globalThis.__ran.at(-1), ["resume", "q1", "--seen", "you"]);
+}));
+
+test("steps that nobody has read yet are not called unreadable", () => panel(async (open) => {
+  const { view, show } = open();
+  view.stepsOpen = true;
+  const next = STEPS();
+  delete next.selected.record; delete next.selected.recordRead;
+  view.addStepFacts(next.selected);
+  assert.match(textOf(stepList(view, show(next)).__node), /^Reading the steps/);
+}));
+
+test("when the plan file can't be read, the panel still reads the record and shows its steps, here and over the chat", () => panel(async (open) => {
+  const { view, cx } = open(), jobs = [], key = "t1|/x";
+  // Without a plan it can read, the engine sends no steps.
+  const poll = async () => {
+    const { selected } = STEPS();
+    for (const k of ["planSteps", "record", "recordRead"]) delete selected[k];
+    globalThis.__answer = answer({ ok: true, swarms: [{ swarmId: "q1" }], availableProviders: ["claude"], selected: { ...selected, coordinatorTerminal: "t1" } });
+    jobs.length = 0;
+    view.spawnRefresh({ ...cx, spawn: (f) => jobs.push(f) }, [], key);
+    await jobs.shift()(cx);
+    await new Promise((r) => setImmediate(r));
+    const { list } = view.viewState();
+    assert.deepEqual(globalThis.__shared["swarm.quest"][key].list, JSON.parse(JSON.stringify(list)));
+    return [list.is, list.total, list.groups.flatMap((g) => g.rows).map((r) => `${r.no} ${r.name}`)];
   };
-  dig(tree);
-  assert.ok(said.includes("Stopped"), said.join(" | "));
-  assert.ok(!said.includes("Done") && !said.includes("✓"));
-  assert.ok(paints.includes("#71717a"), "its part of the bar is the stopped grey, not the waiting one");
+  try {
+    globalThis.__files = { "/h/data/herdr-swarm/q1/side-quests.json": JSON.stringify(RECORD()) };
+    assert.deepEqual(await poll(), ["ok", 2, ["1 Walls", "2 Roof"]]);
+    globalThis.__files = null;
+    assert.deepEqual(await poll(), ["bad", null, []], "the record is gone too: it says so, and is not reading for good");
+  } finally { delete globalThis.__files; }
 }));
 
 test("a step taken up again reads as open also when the stop and the new start are older than the posts window", async () => {
@@ -1712,20 +1861,22 @@ test("when a quest can be ended: one rule for Complete quest in the pill and the
     assert.equal(read([built, no], { stage: "keep", members: { fixer: who("fixer", "worker", over) } }).offers, false, JSON.stringify(over));
   }
   assert.deepEqual(read([built, no], { stage: "keep" }), { offers: true, steps: ["pending"], failed: 1 });
-  assert.equal(read([built, no]).offers, true, "older quest, failed check");
-  assert.equal(read([built, no], { rules: 1 }).offers, false, "new rules, before the report");
+  assert.equal(read([built, no]).offers, false, "before the report");
+  // A quest from before the stages has no report to wait for: its steps decide.
+  assert.equal(read([built, no], { stage: null }).offers, true, "older quest, failed check");
+  assert.equal(read([built, no], { rules: 1, stage: null }).offers, false, "new rules: a failed check holds");
   // A builder that never handed in is not a failed check.
-  assert.equal(read([], { members: { b1: who("b1", "worker", { live: { state: "finished", status: null } }) } }).offers, false);
+  assert.equal(read([], { stage: null, members: { b1: who("b1", "worker", { live: { state: "finished", status: null } }) } }).offers, false);
   // A stopped step: the way out under the new rules.
   const stop = at(4, "coordinator", "decision", "Stopped step 1.", { decision: { kind: "stopped", step: 1 } });
-  assert.deepEqual(read([built, no, stop], { rules: 1 }), { offers: true, steps: ["stopped"], failed: 0 });
+  assert.deepEqual(read([built, no, stop], { rules: 1, stage: null }), { offers: true, steps: ["stopped"], failed: 0 });
   // No step list in the plan: the steps are the agents', and the same rule holds.
-  assert.equal(read([built], { planSteps: [] }).offers, false, "the tester's own step has nothing handed in");
-  assert.equal(read([built, no], { planSteps: [] }).offers, true, "older quest, failed check");
+  assert.equal(read([built], { planSteps: [], stage: null }).offers, false, "the tester's own step has nothing handed in");
+  assert.equal(read([built, no], { planSteps: [], stage: null }).offers, true, "older quest, failed check");
   assert.equal(read([built, no], { planSteps: [], stage: "keep" }).offers, true);
-  assert.equal(read([built, at(3, "t1", "done")], { planSteps: [] }).offers, true);
+  assert.equal(read([built, at(3, "t1", "done")], { planSteps: [], stage: null }).offers, true);
   // A question is accepted at the Keep, not before.
-  assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" } }).offers, false);
+  assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" }, stage: null }).offers, false);
   assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" }, stage: "keep" }).offers, true);
 });
 
@@ -1801,7 +1952,7 @@ function stopMenu(view, swarmId, drawn = null) {
   const find = (x, hit) => (x?.__node ? (hit(x.__node) ? x.__node : inside(x.__node).reduce((found, c) => found ?? find(c, hit), null)) : null);
   const said = (x, out = []) => { if (typeof x === "string") out.push(x); else if (x?.__node) inside(x.__node).forEach((c) => said(c, out)); return out; };
   const colors = new Proxy({}, { get: () => "#000000" });
-  const draw = (name = view.filter) => drawn ? drawn() : view.renderFilterBar({ swarmId, swarms: [], availableProviders: [], members: [], allNodes: [], workers: [], posts: [], progress: { steps: [], doneCount: 0, totalCount: 0 },
+  const draw = (name = view.filter) => drawn ? drawn() : view.renderFilterBar({ swarmId, swarms: [], availableProviders: [], members: [], allNodes: [], workers: [], posts: [], progress: { steps: [], doneCount: 0, totalCount: 0 }, list: { total: null },
     focused: { name, displayName: `@${name}`, canKill: true, canSwitch: false, status: "idle", statusColor: "#000", providerMeta: { id: "claude", label: "Claude", color: "#000" }, provider: "claude" } }, colors);
   const settle = async () => { while (jobs.length) await jobs.shift()(task()); };
   const has = (id) => Boolean(find(draw(), (n) => n.id === id));

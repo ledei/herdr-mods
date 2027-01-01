@@ -37,12 +37,13 @@ async function setup() {
     if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', thinking } }), stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   };
-  const srv = createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: 't1' } });
+  const make = (terminal) => createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: terminal } });
+  const srv = make('t1');
   const planFile = path.join(tmp, 'my-plan.md');
   fs.writeFileSync(planFile, GOOD);
   const start = async (extra = {}) => srv.callTool('swarm_plan', { title: 'Q', cwd: tmp, coordinator_terminal: 't1', plan_file: planFile, ...extra });
   const reviewer = (id, name = 'rd') => srv.callTool('swarm_add', { swarm_id: id, name, provider: 'claude', workspace: 'reviewer', brief: 'read', task: 'read' });
-  return { tmp, appHome, srv, sent, planFile, start, reviewer, plan: (id) => readPlan(appHome, id) };
+  return { tmp, appHome, srv, make, sent, planFile, start, reviewer, plan: (id) => readPlan(appHome, id) };
 }
 
 test('checkPlanFile: owner, owns, done, overlap, after, parallel cap', () => {
@@ -113,6 +114,15 @@ test('swarm_propose runs the plan check and moves archive to council', async () 
   void gen;
   fs.writeFileSync(h.planFile, `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/', 'ok')}`);
   await h.start({ swarm_id: swarmId, plan_file: h.planFile });
+  // An empty file is a plan that was read and says nothing: refused like one with only spaces.
+  const whole = fs.readFileSync(h.planFile);
+  for (const nothing of ['', ' \n']) {
+    fs.writeFileSync(h.planFile, nothing);
+    const empty = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+    assert.equal(empty.ok, false, JSON.stringify(nothing));
+    assert.match(empty.failures.join('\n'), /no steps found/);
+  }
+  fs.writeFileSync(h.planFile, whole);
   const overlap = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
   assert.equal(overlap.ok, false);
   assert.match(overlap.failures.join('\n'), /both own/);
@@ -141,7 +151,11 @@ test('a researcher in council sends the quest back to archive, then propose agai
   for (const n of ['rd', 'rd2']) found[n] = await post(n, 'coordinator', 'done');
   await h.srv.callTool('swarm_council', { swarm_id: swarmId });
   for (const [from, to] of [['rd', 'rd2'], ['rd2', 'rd']]) await post(from, to, 'message', `#${found[to]} "queue is written twice" only when two processes start at the same moment, I ran it.`);
-  fs.appendFileSync(h.planFile, '\n## What the Council settled\n- Disputed: none\n');
+  // What they settled goes into the plan as a new version, which both answer from their own terminals.
+  const change_file = path.join(h.tmp, 'draft.md');
+  fs.writeFileSync(change_file, `${GOOD}\n## What the Council settled\n- Disputed: none\n`);
+  await h.srv.callTool('swarm_plan', { swarm_id: swarmId, title: 'Q', change: 'what the Council settled', change_file, on: 1 });
+  for (const [from, terminal] of [['rd', 't11'], ['rd2', 't12']]) await h.make(terminal).callTool('swarm_post', { swarm_id: swarmId, from, text: 'v2 fine, I read it all' });
   for (const n of ['rd', 'rd2']) await post(n, 'coordinator', 'done', 'All settled.\nDisputed: none');
   assert.equal((await h.srv.callTool('swarm_propose', { swarm_id: swarmId })).ok, true);
   assert.equal(h.plan(swarmId).council.state, 'awaiting_approval');

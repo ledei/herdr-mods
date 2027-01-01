@@ -58,6 +58,13 @@ function setup() {
   return { tmp, appHome, sent, live, srv, make, planFile, call, start, add, say, post, argue, report, posts, plan: () => readPlan(appHome, id), member: (n) => readMembers(appHome, id).members[n], edit: (f) => updatePlan(appHome, id, f) };
 }
 
+/** The coordinator sends `text` as v2 of the plan, and `names` answer from their own terminals. */
+const change = async (s, text, ...names) => {
+  const change_file = path.join(s.tmp, 'draft.md');
+  fs.writeFileSync(change_file, text);
+  const { swarmId, version } = await s.call('swarm_plan', { title: 'Q', change: 'as they agreed', change_file, on: 1 });
+  for (const from of names) await s.make(s.member(from).terminal).callTool('swarm_post', { swarm_id: swarmId, from, text: `v${version} fine, I read it all` });
+};
 const discuss = async (s, a, b) => { await s.argue(a, b); await s.argue(b, a); await s.report(a, b); };
 
 test('separate reports to the coordinator are not enough: propose asks for a Council round', async () => {
@@ -164,12 +171,12 @@ test('calling again during a round reports who is missing and wakes nobody; with
   assert.equal((await s.call('swarm_propose')).ok, true, 'one researcher left has nobody to talk to');
 });
 
-test('the round is bounded: four posts to teammates each, then only the sign-off', async () => {
+test('the round is bounded: ten posts to teammates each, then only the sign-off', async () => {
   const s = setup();
   await s.start(['map', 'risk']);
   await s.report('map', 'risk');
   await s.call('swarm_council');
-  for (let i = 0; i < 4; i++) await s.argue('map', 'risk');
+  for (let i = 0; i < 10; i++) await s.argue('map', 'risk');
   await assert.rejects(s.argue('map', 'risk'), /kind="done"/);
   await assert.rejects(s.say('map', 'all'), /kind="done"/);
   await s.report('map');
@@ -243,7 +250,7 @@ test('a late post after the proposal undoes nothing, and a new topic still wakes
   await discuss(s, 'map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true);
   await s.say('map', 'risk');
-  fs.appendFileSync(s.planFile, '\nA small edit.\n');
+  await change(s, `${GOOD}\nA small edit.\n`, 'map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true, 'the finished round stays finished');
   await s.say('risk', 'map');
   s.sent.length = 0;
@@ -308,19 +315,19 @@ test('one dropped in the middle of a round and switched is waited for again', as
   assert.deepEqual((await s.call('swarm_council')).waitingFor, ['ux']);
 });
 
-test('the four-post cap holds for everyone before approval: before a round, for late joiners, and towards them', async () => {
+test('the ten-post cap holds for everyone before approval: before a round, for late joiners, and towards them', async () => {
   const s = setup();
   await s.start(['map', 'risk']);
   await s.report('map', 'risk');
-  for (let i = 0; i < 4; i++) await s.say('risk', 'map');
-  await assert.rejects(s.say('risk', 'map'), /4 .*posts/, 'before the round');
+  for (let i = 0; i < 10; i++) await s.say('risk', 'map');
+  await assert.rejects(s.say('risk', 'map'), /10 .*posts/, 'before the round');
   await s.call('swarm_council');
   await discuss(s, 'map', 'risk');
   await s.add('ux');
-  for (let i = 0; i < 4; i++) await s.say('ux', 'map');
-  await assert.rejects(s.say('ux', 'map'), /4 .*posts/, 'a late joiner');
-  for (let i = 0; i < 3; i++) await s.say('map', 'ux');
-  await assert.rejects(s.say('map', 'ux'), /4 .*posts/, 'towards a late joiner');
+  for (let i = 0; i < 10; i++) await s.say('ux', 'map');
+  await assert.rejects(s.say('ux', 'map'), /10 .*posts/, 'a late joiner');
+  for (let i = 0; i < 9; i++) await s.say('map', 'ux');
+  await assert.rejects(s.say('map', 'ux'), /10 .*posts/, 'towards a late joiner');
   await s.report('ux');
   await s.say('coordinator', ['map', 'risk', 'ux']);
 });
@@ -356,7 +363,7 @@ test('namesFinding: number, quoted words and a point of its own; praise does not
   ]) assert.equal(post(text, to), false, why);
 });
 
-test('"looks good" does not count as discussing; the agent is told at once, also after its four posts', async () => {
+test('"looks good" does not count as discussing; the agent is told at once, also after its ten posts', async () => {
   const s = setup();
   await s.start(['map', 'risk']);
   await s.report('map', 'risk');
@@ -364,7 +371,7 @@ test('"looks good" does not count as discussing; the agent is told at once, also
   assert.match(s.sent.at(-1).text, /#<number> "<words/, 'the opening says how');
   const r = await s.post('map', 'risk', 'Looks good to me, I agree.');
   assert.match(r.note, /does not count/);
-  for (let i = 0; i < 3; i++) await s.post('map', 'risk', 'Still looks good.');
+  for (let i = 0; i < 9; i++) await s.post('map', 'risk', 'Still looks good.');
   await assert.rejects(s.report('map'), /quote/);
   await assert.rejects(s.post('map', 'risk', 'Looks good again.'), /quote/);
   assert.equal((await s.argue('map', 'risk')).note, undefined, 'the one that counts gets through');
@@ -519,7 +526,7 @@ test('an open dispute survives a new topic round until its author withdraws it',
   await s.post('risk', 'coordinator', 'Disputed: a lock is needed, with @map', 'done');
   await s.call('swarm_council', { topic: 'one more', without: ['risk'] });
   assert.match((await s.call('swarm_propose')).failures.join('\n'), /@risk.*a lock is needed/s, 'leaving it out does not settle it');
-  fs.writeFileSync(s.planFile, SETTLED);
+  await change(s, SETTLED, 'map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true, 'the plan settles it');
 });
 

@@ -37,8 +37,8 @@ if want dialogs; then
   send_text "/rpc-input"
   expect '[ "$(d "d[\"dialog\"][\"method\"]")" = input ]' "an extension command's dialog outside a run" 8
   cmd focus; sleep 0.3
-  keys_or esc '[ "$(d "d[\"dialog\"]")" = null ]' "key:escape" "Esc cancels it"
-  [ "$(d 'd["lastAnswer"]["cancelled"]')" = true ] && ok "sent cancelled: true" || fail "cancel"
+  keys_or esc '[ "$(d "d[\"dialog\"]")" = null ]' "key:escape" "Esc closes it in the chat"
+  [ "$(d 'd["lastAnswer"]["closed"]')" = true ] && ok "closed here only, no no sent" || fail "close"
 fi
 
 # --- flow: a select whose title is a 64-line command -------------------------------------------

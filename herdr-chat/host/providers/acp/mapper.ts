@@ -9,6 +9,7 @@ import type {
   Usage,
 } from "../types.ts";
 import { num, str } from "../../tools.ts";
+import { stripStartNote } from "../../pins.ts";
 
 type Rec = Record<string, any>;
 
@@ -195,7 +196,7 @@ export class AcpMapper {
     this.pendingUser = null;
     out.push({
       type: "user_message",
-      text: stripLeadingCheckpoint(u.text),
+      text: stripStartNote(stripLeadingCheckpoint(u.text)),
       images: u.images.length,
       ...(u.images.length ? { imageBlocks: u.images } : {}),
       source: "composer",

@@ -31,9 +31,9 @@ const button = (cls, text, onclick, icon = '') => { const b = html('button', cls
 // Canvas px plus screen px: stays the same size on screen at any zoom (--s is on the layer).
 const at = (x, y, dx = 0, dy = 0) => `left:calc(${x}px + ${dx}px / var(--s));top:calc(${y}px + ${dy}px / var(--s))`;
 
-/** ctx: layer, canvas (id), boardsUrl, boards, camera, page() (the page shown), showPage(page, focusFile),
- *  selected() (the one selected board's file, or null), select(file), tell(message) (to the herdr panel). */
-export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage, selected, select, tell, onPanelChange = () => {} }) {
+/** ctx: layer, canvas (id), boardsUrl, boards, camera, page() (the page shown),
+ *  selected() (the one selected board's file, or null), tell(message) (to the herdr panel). */
+export function init({ layer, canvas, boardsUrl, boards, camera, page, selected, tell, onPanelChange = () => {} }) {
   let groups = [], compare = null, panelFor;
   const frames = new Map(); // key → {node, frame, props?} for prop variants and the compare board
   const marks = el('div', 'vmarks');
@@ -178,13 +178,24 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
     for (let t = blocker(x, cb.y); t; t = blocker(x, cb.y)) x = t[0] + t[2] + GAP;
     return box(x, cb.y);
   }
-  // The old version beside the board, and the view on both.
+  // The board and the old version beside it, on the page shown.
+  function bothBox(file) {
+    const b = boards.get(file), o = compareBox(b);
+    const x = Math.min(b.x, o.x), y = Math.min(b.y, o.y);
+    return { x, y: y - 60, w: Math.max(b.x + b.w, o.x + o.w) - x, h: Math.max(b.y + b.h, o.y + o.h) - y + 60 };
+  }
+  // The person's own: the view goes there at once.
   function showCompare(c) {
     compare = c;
     draw();
-    const b = boards.get(c.file), o = compareBox(b);
-    const x = Math.min(b.x, o.x), y = Math.min(b.y, o.y);
-    camera.fit({ x, y: y - 60, w: Math.max(b.x + b.w, o.x + o.w) - x, h: Math.max(b.y + b.h, o.y + o.h) - y + 60 }, { animate: true });
+    camera.fit(bothBox(c.file), { animate: true });
+  }
+  // An agent's opens here at once; the view goes there in its turn (main.js takeTurn), to what compared() resolves.
+  let opening = null;
+  async function compared({ file, ts }) {
+    await opening;
+    if (compare?.file !== file || compare.ts !== ts || !boards.get(file)) throw new Error('The comparison was closed');
+    return { page: boards.get(file).page, rect: () => bothBox(file) };
   }
 
   // ---------- the bridge of our frames: booted → props {set} (T11's op); no answer in PROPS_MS: the board shows its defaults ----------
@@ -220,7 +231,8 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   const togglePanel = () => setPanelOpen(panel.hidden);
   const closePanel = () => setPanelOpen(false);
   const isOpen = () => !panel.hidden;
-  let picked = null, naming = false, noteText = '', copied = null; // copied: the kopia's folder, while its note shows
+  let picked = null, naming = null, // naming: the field for a checkpoint's name, one and the same while the panel is drawn again
+    noteText = '', copied = null; // copied: the kopia's folder, while its note shows
   function note(t) { noteText = t; const n = panel.querySelector('.vnote'); if (n) n.textContent = t; }
 
   async function renderPanel() {
@@ -234,19 +246,20 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
     const cps = data.checkpoints || [], list = (data.versions || []).map((ts, i) => ({ ts, n: i + 1 })).reverse();
     if (!list.some((v) => v.ts === picked)) picked = list[0]?.ts ?? null;
     const head = html('div', 'vhead', `${HISTORY}<b>Versions</b>`);
-    if (naming) {
-      const f = el('input', 'vname');
+    const inName = naming && (naming === document.activeElement || !naming.isConnected);
+    if (naming) head.append(naming);
+    else head.append(button('ghost small', 'Checkpoint', () => {
+      const f = naming = el('input', 'vname');
       f.placeholder = 'Name this checkpoint'; f.maxLength = 120;
       f.onkeydown = async (e) => {
-        if (e.key === 'Escape') { naming = false; return renderPanel(); }
+        if (e.key === 'Escape') { naming = null; return renderPanel(); }
         if (e.key !== 'Enter') return;
-        naming = false;
-        try { const cp = await post('/__agent/checkpoint', { label: f.value.trim() }); noteText = `Checkpoint "${cp.label}" saved`; } catch (err) { noteText = err.message; }
+        naming = null;
+        try { const cp = await post('/__agent/checkpoint', { label: f.value.trim() }); noteText = `Checkpoint "${cp.label}" saved`; } catch (err) { naming = f; noteText = err.message; }
         renderPanel();
       };
-      head.append(f);
-      setTimeout(() => f.focus());
-    } else head.append(button('ghost small', 'Checkpoint', () => { naming = true; renderPanel(); }));
+      renderPanel();
+    }));
     const closeBtn = button('pclose', '', () => closePanel(), X);
     closeBtn.setAttribute('aria-label', 'Close Versions');
     head.append(closeBtn);
@@ -294,18 +307,17 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
       el('div', 'vsub', file ? stem(file) : 'Select a board to see its versions.'),
       ...(file && !rows.length ? [el('div', 'vempty dim', 'No versions yet. One is kept before every change.')] : rows), acts,
       el('div', 'vsub', 'Checkpoints'), ...(cpRows.length ? cpRows : [el('div', 'vempty dim', 'None yet.')]), foot, msg);
+    if (inName) naming.focus();
   }
 
   // ---------- events ----------
   function onEvent(ev) {
     if (ev.type === 'groups') return reload();
     if (ev.type === 'compare' && typeof ev.file === 'string') {
-      const b = boards.get(ev.file);
-      if (!b) return;
-      api.json('GET', `/__atelier/versions?canvas=${encodeURIComponent(canvas)}&file=${encodeURIComponent(ev.file)}`).then((v) => {
-        if (b.page !== page()) showPage(b.page, ev.file);
-        select(ev.file);
-        showCompare({ file: ev.file, ts: ev.ts, n: v.versions.indexOf(ev.ts) + 1 });
+      if (!boards.get(ev.file)) return;
+      opening = api.json('GET', `/__atelier/versions?canvas=${encodeURIComponent(canvas)}&file=${encodeURIComponent(ev.file)}`).then((v) => {
+        compare = { file: ev.file, ts: ev.ts, n: v.versions.indexOf(ev.ts) + 1 };
+        draw();
       }, () => {});
     }
     if (ev.type === 'file' && ev.file?.endsWith('.dc.html')) { // a prop variant reloads with the new file
@@ -315,5 +327,5 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   }
 
   reload();
-  return { draw, reload, onEvent, togglePanel, closePanel, isOpen };
+  return { draw, reload, onEvent, compared, togglePanel, closePanel, isOpen };
 }

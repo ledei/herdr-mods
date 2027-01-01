@@ -190,7 +190,7 @@ export function layoutIssues(boards, groups) {
 }
 
 // What an agent needs to find its way: pages, boards (size, page, group, variant label), notes, files missing either way,
-// and layout issues.
+// the board that plays when it opens, and layout issues.
 export function summary(c) {
   const { obj: cj } = c.read();
   const groups = c.sideRead('groups.json', []);
@@ -205,6 +205,7 @@ export function summary(c) {
   });
   return {
     id: c.id, path: c.dir, title: cj.title ?? null, pages: cj.pages ?? [], designSystems: cj.designSystems ?? [],
+    play: boards.find((b) => b.file === cj.launch?.play && !b.missing)?.file ?? null, // "launch": {"play": "<board>"} plays when the canvas opens
     boards, notes: cj.notes ?? {}, notInCanvas: onDisk.filter((f) => !Object.hasOwn(cj.boards, f)),
     layoutIssues: layoutIssues(boards, groups),
   };

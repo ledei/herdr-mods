@@ -11,6 +11,25 @@ export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includ
 
 /** Posts one agent may send to teammates in one Council round (or before one opens); the sign-off is always allowed. */
 export const COUNCIL_POSTS = 4;
+/** The open chat, for quests made since rules 2: the limits, the alarm and the brief. */
+export const newChat = (plan) => plan?.rules >= 2;
+export const CHAT_POSTS = 10;
+export const CHAT_WORDS = 80;
+/** Whether `post` counts there: its author named a member, or nobody. To the coordinator alone, and answers about a version, are free. */
+export const countsInChat = (post, members) => {
+  const named = post.to?.filter((n) => n !== post.from) ?? [];
+  return !post.version && (Boolean(post.unnamed) || !named.length || named.some((n) => members?.[n]));
+};
+/** While its Council is open: posts reach everyone and wait for a turn to end, and challengers' findings are held. */
+export const openChat = (plan) => newChat(plan) && beforeApproval(plan) && plan.council?.round?.members?.length > 1;
+/** Everyone in the open chat: the members that run and are not left out (councilRound's test), challengers too. */
+export const inChat = (plan, members) => Object.keys(members ?? {}).filter((n) => members[n].status !== 'killed' && !(members[n].briefSeq <= plan.council?.round?.without?.[n]));
+/** A challenger has answered once it has posted findings (also none) or a sign-off since its brief. */
+export const hasAnswered = (name, member, posts) => posts.some((p) => p.from === name && p.seq > (member?.briefSeq ?? 0) && (Boolean(p.findings) || p.kind === 'done'));
+/** A challenger that has not answered neither gets nor reads another challenger's post, so it looks with its own eyes. */
+export const unseenBy = (reader, post, members, posts) => post.from !== reader && isChallenger(members?.[reader]?.role) && isChallenger(members?.[post.from]?.role) && !hasAnswered(reader, members[reader], posts);
+/** A post whose author named the coordinator and nobody else: it is not counted against CHAT_POSTS. */
+export const toCoordinatorOnly = (post) => !post.unnamed && post.to.includes('coordinator') && post.to.every((n) => n === 'coordinator' || n === post.from);
 /** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */
 export const isChallenger = (role) => /^challenger\b/i.test(String(role ?? '').trim());
 const QUOTE_WORDS = 3;
@@ -68,12 +87,14 @@ export function disputesIn(text) {
 
 /**
  * The Council round: the read-only agents discuss their findings with each other before the plan is proposed.
- * `plan.council.round` is { seq, members, without, back, cites, first }: posts after `seq` belong to it, `without` maps
- * each agent left out to the seq it was left out at, `back` names those swarm_switch gave their seat back, and `first`
+ * `plan.council.round` is { seq, members, without, back, cites, first, finished, out, gone }: posts after `seq` belong
+ * to it, `without` maps each agent left out to the seq it was left out at, `back` names those swarm_switch gave their seat back, and `first`
  * is the seq the first round opened at: a dispute stays open across rounds until its author's latest sign-off drops it. An agent is finished once it has taken up a teammate's finding
  * (see namesFinding) and then signed off with kind "done"; nothing posted later undoes that. Fewer than two seats need
  * no round. A round without `cites` was opened before that rule: any post to a teammate counts there.
  * An agent whose spawn brief is newer than either seq counts as new, even under a name used before.
+ * `finished`, `out` and `gone` are for whoever joins later (see noteFinished and heldBefore): `out` maps a member to the seq
+ * it was first left out at, and a later agent of its name never changes that.
  */
 export function councilRound(plan, members, posts) {
   const round = plan?.council?.round ?? null;
@@ -111,8 +132,34 @@ export function councilRound(plan, members, posts) {
     unsigned,
     // What is still open, by who said so in their latest sign-off: { name: [dispute] }.
     disputes,
-    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name))).filter((p) => p.to?.some((t) => t !== name && members?.[t])).length,
+    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name)))
+      .filter((p) => (newChat(plan) ? countsInChat(p, members) : p.to?.some((t) => t !== name && members?.[t]))).length,
   };
+}
+
+/**
+ * The round with who has finished it by now: `finished` maps a member to the seq of the post it was saved with, for good.
+ * Only members: councilRound calls nobody silent who is not in the round.
+ * `gone` maps a member to the brief that gave its name to a new agent: what that one says is no word of the member.
+ * Only a round that opened with `finished` gets notes: an older one counts as not held for whoever joins later.
+ */
+export function noteFinished(round, members, posts) {
+  if (!round?.finished) return round;
+  const own = posts.filter((p) => !(p.seq > round.gone?.[p.from]));
+  const { seats, silent, unsigned } = councilRound({ council: { round: { ...round, without: {} } } }, members, own);
+  const done = seats.filter((n) => round.members.includes(n) && members[n].briefSeq <= round.seq && !silent.includes(n) && !unsigned.includes(n));
+  return { ...round, finished: { ...Object.fromEntries(done.map((n) => [n, posts.at(-1).seq])), ...round.finished } };
+}
+
+/**
+ * Whether the last round was held when somebody joined at `seq`: everyone of it had finished or was left out by then,
+ * two or more had finished, and one of those is still the same agent and alive.
+ */
+export function heldBefore(plan, members, seq) {
+  const { seq: opened, members: all = [], finished = {}, out = {} } = plan?.council?.round ?? {};
+  const held = all.filter((n) => finished[n] < seq);
+  return held.length > 1 && all.every((n) => finished[n] < seq || out[n] < seq)
+    && held.some((n) => members[n]?.briefSeq <= opened && members[n].status !== 'killed');
 }
 
 export const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;

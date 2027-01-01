@@ -13,10 +13,11 @@
 <link rel="stylesheet" href="tweaks.css">
 <link rel="stylesheet" href="variants.css">
 <link rel="stylesheet" href="capture.css">
+<link rel="stylesheet" href="pills.css">
 <script type="module" src="main.js"></script>
 </head>
 <body data-state="starting">
-<main id="view" aria-label="Canvas">
+<main id="view" aria-label="Canvas" tabindex="-1">
   <div id="layer"></div>
 </main>
 
@@ -49,6 +50,7 @@
     <span class="tb-sep" aria-hidden="true"></span>
     <button class="tool" id="tb-layers" data-panel="layers" type="button" aria-label="Layers (L)" data-tip="Layers" data-key="L" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></button>
     <button class="tool" id="tb-inspector" data-panel="inspector" type="button" aria-label="Inspector (I)" data-tip="Inspector" data-key="I" aria-pressed="false" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10"/><path d="M18 6h2"/><circle cx="16" cy="6" r="2"/><path d="M4 18h4"/><path d="M12 18h8"/><circle cx="10" cy="18" r="2"/><path d="M4 12h2"/><path d="M10 12h10"/><circle cx="8" cy="12" r="2"/></svg></button>
+    <button class="tool" id="tb-tweaks" data-panel="tweaks" type="button" tabindex="0" aria-label="Tweaks" data-tip="Tweaks" aria-pressed="false" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg><span class="tw-dot" hidden></span></button>
     <button class="tool tb-chat-btn" id="tb-send-sel" type="button" aria-label="Add selection to chat" data-tip="Add to chat" data-key="C" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h9"/><path d="M16 5h6"/><path d="M19 2v6"/></svg></button>
   </div>
 </div>

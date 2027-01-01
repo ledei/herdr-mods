@@ -299,14 +299,14 @@ test('designs: before the approval, and in a quest without one, they change as b
 
 test('rules: a gated quest gets the new rules when it is created, and no later swarm_plan call takes them away', async () => {
   const s = await setup().start();
-  assert.equal(s.plan().rules, 1);
+  assert.equal(s.plan().rules, 2);
   const tries = [{}, { plan_file: '' }, { approval: true }, { tasks: { a: 'b' }, failover: [] }, { coordinator_terminal: 't1' }];
-  for (const args of tries) { await s.replan(args); assert.equal(s.plan().rules, 1, JSON.stringify(args)); }
+  for (const args of tries) { await s.replan(args); assert.equal(s.plan().rules, 2, JSON.stringify(args)); }
   for (const kind of ['decision', 'switched', ' Decision']) await assert.rejects(s.call('swarm_post', { from: 'coordinator', text: 'x', kind }), /reserved/, kind);
   await assert.rejects(s.replan({ approval: false }), /gated/);
   await assert.rejects(s.replan({ rules: 0 }), /Unknown argument/);
   await s.make('t9').callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't9' });
-  assert.equal(s.plan().rules, 1, 'a new session that takes the seat keeps them');
+  assert.equal(s.plan().rules, 2, 'a new session that takes the seat keeps them');
 });
 
 test('rules: a quest made before them stays without, and swarm_plan keeps fields it does not know', async () => {
@@ -376,7 +376,7 @@ test('approved values: an older session that saves the plan without them loses n
 test('approved values: a change made by these rules is the approved one from then on, and before approval only the rules and the small job are kept', async () => {
   const s = await setup().start({ small_job: true });
   saveAsBefore(s, (p) => { delete p.rules; delete p.smallJob; });
-  assert.deepEqual([s.plan().rules, s.plan().smallJob], [1, true]);
+  assert.deepEqual([s.plan().rules, s.plan().smallJob], [2, true]);
   await s.replan({ small_job: false });
   saveAsBefore(s, (p) => { delete p.smallJob; });
   assert.equal(s.plan().smallJob, false);
@@ -520,7 +520,7 @@ test('finish line: it changes only when the person names the question, and the r
   await s.srv.personPost(s.id, `#${seq} no, wait`);
   await assert.rejects(answer({ person_post: first }), new RegExp(`#${first + 1}`), 'a later answer replaces it');
   await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
-  await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
+  await s.srv.personPost(s.id, `#${seq}: Yes.\nYes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
   await s.post('check', 'VERIFIED whole quest');
   await answer();

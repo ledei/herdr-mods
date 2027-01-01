@@ -17,10 +17,21 @@ const ago = (ts) => {
 };
 const tidOf = (id) => /#(\d+)/.exec(id || '')?.[1];
 
-/** focus(file): show that board's page; onChange(kind): 'count' (open count changed), 'tool' (repin wants the tool). */
+/** Says it for a moment, above the toolbar. */
+export function toast(text) {
+  const t = el('div', 'ctoast', text);
+  t.setAttribute('role', 'status');
+  document.body.append(t);
+  setTimeout(() => t.remove(), 3000);
+}
+
+/** focus(file): show that board's page; onChange(kind): 'count' (drawn again: the open count, a box that opened or closed), 'tool' (repin wants the tool). */
 export function createComments({ layer, canvas, boards, camera, page, focus, onChange }) {
   let list = [], open = null, draft = null, repin = null, showResolved = false;
   const live = new Map(); // comment id → bbox the live board gave
+  const texts = new Map(); // what is typed and not sent, by the new comment (draft) or the thread's id: a box that is drawn again has it
+  const unsent = (of, text) => texts.set(of, [text, texts.get(of)].filter(Boolean).join(' ')); // with what they typed since
+  const refused = []; // new comments the server didn't save: each comes back when no other box is open
   const marks = el('div', 'marks cmarks');
   const panel = own(el('aside', 'cpanel'));
   panel.setAttribute('aria-label', 'Comments');
@@ -56,13 +67,19 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     if (dx) node.style.left = `${18 - dx}px`;
     if (up || dy) node.style.top = `${-40 + (up || -dy)}px`;
   }
+  // Drawn again under a press, what is pressed would be gone before its click: it waits until they let go.
+  let held = false, late = false;
+  marks.addEventListener('pointerdown', () => { held = true; }, true); // own() stops it at the pin
+  for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, (e) => { if (held && (type !== 'blur' || e.target === window)) setTimeout(() => { held = false; if (late) draw(); }); }, true); // after the click
   function draw() {
+    late = held;
+    if (held) return;
     if (!marks.isConnected) layer.append(marks);
-    // A redraw (a push from an agent, fresh bboxes) while someone is typing in the composer or a reply: the same
-    // composer or thread, drawn again, keeps the text and the focus. A send empties its field first.
-    const was = marks.querySelector('.cpop input'), typed = was && { of: was.closest('.cpop').of, text: was.value, focused: was === document.activeElement };
+    // A redraw (a push from an agent, fresh bboxes) while someone is typing: the same box keeps the focus.
+    const was = marks.querySelector('.cpop input'), focused = was && was === document.activeElement && was.closest('.cpop').of;
     marks.replaceChildren();
-    const p = page();
+    const p = page(), back = draft || open ? -1 : refused.findIndex((d) => boards.get(d.board)?.page === p);
+    if (back >= 0) [draft] = refused.splice(back, 1);
     for (const k of list) {
       const b = boardOf(k), r = bboxOf(k);
       if (!b || b.page !== p || !r || !shown(k)) continue;
@@ -80,22 +97,24 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
         popAt(b, r[0] + r[2], r[1], composer());
       }
     }
-    const now = typed && marks.querySelector('.cpop input');
-    if (now && now.closest('.cpop').of === typed.of) { now.value = typed.text; if (typed.focused) now.focus(); }
+    const now = marks.querySelector('.cpop input');
+    if (now && now.closest('.cpop').of === focused) now.focus();
     if (!panel.hidden) renderPanel();
     onChange('count');
   }
 
   // ---------- composer and thread ----------
-  function field(placeholder, send) {
+  function field(placeholder, of, send) {
     const row = el('div', 'crow');
     const lab = el('label', 'cfield');
     lab.append(el('span', 'sr', placeholder));
     const input = el('input');
     input.placeholder = placeholder;
+    input.value = texts.get(of) ?? '';
+    input.oninput = () => texts.set(of, input.value);
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); const t = input.value.trim(); input.value = ''; send(t); }
-      if (e.key === 'Escape') { e.stopPropagation(); open = null; draft = null; draw(); }
+      if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); const t = input.value.trim(); input.value = ''; texts.delete(of); send(t); }
+      if (e.key === 'Escape') { e.stopPropagation(); texts.delete(of); open = null; draft = null; draw(); }
     });
     lab.append(input);
     row.append(lab);
@@ -115,7 +134,7 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     pop.of = d;
     const h = d.kind === 'area' ? head(PIN, 'Comment on an area of ', null) : head(PIN, 'Comment on ', { anchor: d.anchor, kind: 'pin' });
     if (d.kind === 'area') h.querySelector('b').textContent = stem(d.board);
-    const { row, input } = field('Add a comment', (text) => post(text));
+    const { row, input } = field('Add a comment', d, (text) => post(text));
     const go = el('button', 'prim', 'Comment');
     go.type = 'button';
     go.onclick = () => input.value.trim() && post(input.value.trim());
@@ -127,12 +146,13 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
   async function post(text) {
     const d = draft;
     draft = null;
+    texts.delete(d);
     try {
       const k = await api.json('POST', '/__agent/comments', { canvas, text, from: 'shell', kind: d.kind, board: d.board,
         ...(d.kind === 'area' ? { rect: d.rect } : { anchor: { id: d.anchor.id, label: d.anchor.label, bbox: d.anchor.bbox } }) });
       if (!list.some((x) => x.id === k.id)) list.push(k); // the push of its own write may have reloaded the list first
       open = k.id;
-    } catch (e) { toast(`The comment was not saved: ${e.message}`); }
+    } catch (e) { unsent(d, text); refused.push(d); toast(`The comment was not saved: ${e.message}`); }
     draw();
   }
   function thread(k) {
@@ -157,7 +177,10 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
       msg.append(who, el('span', '', m.text));
       pop.append(msg);
     }
-    const { row } = field('Reply', (text) => act('/__agent/reply', { id: k.id, text, kind: 'user' }, (r) => Object.assign(k, r.comment)));
+    const { row } = field('Reply', k.id, (text) => act('/__agent/reply', { id: k.id, text, kind: 'user' }, (r) => Object.assign(k, r.comment), (why) => {
+      unsent(k.id, text);
+      return `The answer was not saved: ${why}`;
+    }));
     const res = el('button', 'ghost', k.status === 'resolved' ? 'Reopen' : 'Resolve');
     res.type = 'button';
     res.onclick = () => act('/__agent/resolve', { id: k.id, open: k.status === 'resolved' }, (r) => Object.assign(k, r));
@@ -177,15 +200,9 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     n.append(t);
     return n;
   }
-  async function act(route, body, then) {
-    try { then(await api.json('POST', route, { canvas, ...body })); } catch (e) { toast(e.status === 404 ? 'This Atelier cannot do that yet.' : e.message); }
+  async function act(route, body, then, not = (why) => why) {
+    try { then(await api.json('POST', route, { canvas, ...body })); } catch (e) { toast(not(e.status === 404 ? 'This Atelier cannot do that yet.' : e.message)); }
     draw();
-  }
-  function toast(text) {
-    const t = el('div', 'ctoast', text);
-    t.setAttribute('role', 'status');
-    document.body.append(t);
-    setTimeout(() => t.remove(), 3000);
   }
 
   // ---------- the list ----------
@@ -257,7 +274,9 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     setTool(on) { panel.hidden = !on; if (on) renderPanel(); else { draft = null; repin = null; open = null; } draw(); },
     // A board file changed: atelierd has followed the anchors by the time the swap lands.
     fileChanged(file) { const b = boards.get(file); setTimeout(() => reload().then(() => b && refresh(b)), 300); },
-    escape() { if (!draft && !open && !repin) return false; draft = null; open = null; repin = null; draw(); return true; },
+    /** A comment is being written, or a thread is open on the page that shows. */
+    isOpen: () => Boolean(marks.querySelector('.cpop')),
+    escape() { if (!draft && !open && !repin) return false; texts.delete(draft ?? open); draft = null; open = null; repin = null; draw(); return true; },
     openCount: () => list.filter((k) => k.status !== 'resolved').length,
   };
 }

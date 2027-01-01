@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import readline from 'node:readline';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { t9Tools } from './tools/t9.mjs';
@@ -20,6 +21,7 @@ import t10Tools from './tools/t10.mjs';
 import { t11Tools } from './tools/t11.mjs';
 import { t12Tools } from './tools/t12.mjs';
 import { marksTools } from './tools/marks.mjs';
+import { goTools } from './tools/go.mjs';
 import { panelLib, pauseKey, touches } from '../server/pause.mjs';
 import { canvasId, realDir } from '../server/canvas.mjs';
 
@@ -48,6 +50,7 @@ Scenarios, start points and mock on/off: atelier_props get, then set to preview;
 Layout changes go through atelier_board, never by hand in canvas.json. Before the first edit to a board, atelier_version checkpoint.
 Errors in the view (erroredArtboards, firstError) come from the boards: read atelier_logs and fix them before saying done.
 Atelier's server leaves when unused and a tool call starts it again. If the tools still say it is not running, ask the user to open the Atelier panel in herdr.
+To show the user something they can't see: atelier_go moves their view there. It waits for their hand; when it is refused, say it in a message.
 Motion and transitions: atelier_record films a board (frames, filmstrip, event log); headless starts from the start state, so pass steps.
 "attached" in the view context is the user pointing: marked screenshots (kind "shot", a PNG), recordings ("rec": filmstrip, events) and elements ("el") they added; open the files, the anchor ids are the elements meant.
 With the panel closed, play needs it, but atelier_shot runner "headless" (with steps) and atelier_logs still work.`;
@@ -112,6 +115,10 @@ async function api(method, p, body) {
   }
 }
 
+// Who calls, for an agent that no terminal names: this process, and the program it said it is (initialize).
+const SELF = randomUUID();
+let program = '';
+
 /** One call to atelierd. Resolves the JSON body; throws ToolError with atelierd's own error text on a non-2xx. */
 function callOnce(method, p, body) {
   const data = body === undefined ? undefined : JSON.stringify(body);
@@ -120,7 +127,7 @@ function callOnce(method, p, body) {
     const req = http.request({
       host: u.hostname, port: u.port, method, path: p, timeout: 65000,
       agent: false, // a kept-alive socket the server is just closing would fail the call as "not running"
-      headers: { host: u.host, authorization: `Bearer ${pf.token}`, ...(process.env.HC_TERMINAL_ID ? { 'x-herdr-terminal': process.env.HC_TERMINAL_ID } : {}), ...(data ? { 'content-type': 'application/json' } : {}) },
+      headers: { host: u.host, authorization: `Bearer ${pf.token}`, ...(process.env.HC_TERMINAL_ID ? { 'x-herdr-terminal': process.env.HC_TERMINAL_ID } : {}), 'x-atelier-agent': SELF, 'x-atelier-program': program, ...(data ? { 'content-type': 'application/json' } : {}) },
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -341,7 +348,7 @@ const TOOLS = {
 };
 
 // edit and props, then version and variants (T9's atelier_version adds checkpoint restore and compare).
-Object.assign(TOOLS, t10Tools({ api, canvasOf, ToolError, CANVAS, ID }), t11Tools({ api, canvasOf, CANVAS, BOARD }), t12Tools({ api, canvasOf, CANVAS, BOARD }), marksTools({ api, canvasOf, CANVAS }), t9Tools({ api, qs, canvasOf, ToolError, CANVAS, BOARD }));
+Object.assign(TOOLS, t10Tools({ api, canvasOf, ToolError, CANVAS, ID }), t11Tools({ api, canvasOf, CANVAS, BOARD }), t12Tools({ api, canvasOf, CANVAS, BOARD }), marksTools({ api, canvasOf, CANVAS }), goTools({ api, canvasOf, CANVAS, BOARD, ID }), t9Tools({ api, qs, canvasOf, ToolError, CANVAS, BOARD }));
 
 const fullList = () => Object.entries(TOOLS).map(([name, t]) => ({
   name, description: t.description,
@@ -396,6 +403,7 @@ async function call(id, params) {
 async function handle(msg) {
   if (msg.id === undefined || msg.method === undefined) return; // notifications, and responses we never asked for
   if (msg.method === 'initialize') {
+    program = String(msg.params?.clientInfo?.name ?? '').replace(/[^\x20-\x7e]/g, '').slice(0, 60); // a header takes no more
     return reply(msg.id, {
       protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} },
       serverInfo: { name: LITE ? 'atelier-lite' : 'atelier', version: '0.2.0' }, instructions: LITE ? LITE_INSTRUCTIONS : INSTRUCTIONS,

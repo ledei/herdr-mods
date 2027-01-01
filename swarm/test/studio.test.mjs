@@ -680,9 +680,14 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     renderedIds.clear();
     view.render(cx);
     assert.ok(renderedIds.has("plan-empty") && !renderedIds.has("plan-md"), "no path and no brief: empty, no stale plan");
-    view.snapshot.selected.plan.goal = { title: "Live Team", line: "Ship it" };
+    // As a poll brings it: a new object, never the old one changed in place.
+    view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, plan: { ...view.snapshot.selected.plan, goal: { title: "Live Team", line: "Ship it" } } } };
     renderedIds.clear();
     view.render(cx);
+    assert.equal(view.stSnap, view.snapshot, "a draw keeps the view it worked out");
+    const kept = view.st;
+    view.render(cx);
+    assert.equal(view.st, kept, "and the next draw of the same poll uses it");
     assert.ok(renderedIds.has("plan-md") && !renderedIds.has("plan-empty"), "no file: the goal is shown instead");
     delete globalThis.__testPlanText;
     delete globalThis.__testReads;
@@ -716,15 +721,23 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval"), "no banner while researching");
       gate("council", { state: "awaiting_approval", proposedAt: 1 });
-      for (const mode of ["studio", "plan"]) {
-        view.viewMode = mode;
-        renderedIds.clear();
-        const tree = view.render(cx);
-        assert.ok(renderedIds.has("plan-approval") && renderedIds.has("approve-run"), `banner in the ${mode} view`);
-        assert.ok(findNode(tree, "approve-run").children.includes("Approve and run"));
-      }
+      // On both: the line. Approve only where the plan can be read; the Studio takes you there.
       view.viewMode = "studio";
+      renderedIds.clear();
+      const studio = view.render(cx);
+      assert.ok(renderedIds.has("plan-approval") && !renderedIds.has("approve-run"), "the line in the studio view, without Approve");
+      assert.ok(findNode(studio, "wait-look").children.includes("Read plan"));
+      findNode(studio, "wait-look").handlers.click({}, cx);
+      assert.equal(view.viewMode, "plan", "Read plan opens Plan");
+      renderedIds.clear();
+      const plan = view.render(cx);
+      assert.ok(renderedIds.has("plan-approval") && renderedIds.has("approve-run"), "banner in the plan view");
+      assert.ok(findNode(plan, "approve-run").children.includes("Approve and run"));
       execCalls.length = 0;
+      findNode(view.render(cx), "approve-run").handlers.click({}, cx);
+      assert.equal(view.busyAction, null, "a press in the button's first second does nothing");
+      const rested = () => { view.render(cx); view.onScreen.wait.at -= 1100; }; // seen for more than its second
+      rested();
       const btn = findNode(view.render(cx), "approve-run");
       btn.handlers.click({}, cx);
       btn.handlers.click({}, cx);
@@ -737,6 +750,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       // a refused approval keeps the banner and shows the first error line
       gate("council", { state: "awaiting_approval", proposedAt: 1 }); // the refresh after the first call replaced the snapshot
       globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "Council is not awaiting approval\nsecond" }), stderr: "" };
+      rested();
       findNode(view.render(cx), "approve-run").handlers.click({}, cx);
       await new Promise((r) => setTimeout(r, 10));
       delete globalThis.__testExecFail;
@@ -748,6 +762,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval") && !view.approveError, "approved: banner and error gone");
 
+      view.viewMode = "studio";
       // Who can't go on shows on their own screen, and a small job's plan waits in the Keep: no Council is built.
       const hallOf = (swarmId, w1, plan = {}, posts = []) => {
         gate(plan.stage || "forge", plan.council || { state: "approved" });
@@ -842,6 +857,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       // (The poll after a press reads this stand-in's empty quest: put the plan back.)
       const press = async () => { const { planPath, planText, planFor, planSeen } = view; execCalls.length = 0; findNode(view.render(cx), "approve-run").handlers.click({}, cx); await wait(); waiting(); Object.assign(view, { planPath, planText, planFor, planSeen }); return execCalls.filter(([, a]) => a[0] === "approve").map(([, a]) => a); };
       const note = () => findNode(view.render(cx), "plan-updated");
+      view.viewMode = "plan"; // where the plan can be read, and approved
       try {
         waiting();
         await show("# Another quest", { planFile: "/tmp/other/plan.md" });
@@ -850,6 +866,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
           view.planFor = null; // as after another quest was shown
           await show(text);
           assert.equal(note(), null, "a plan shown for the first time is not an update");
+          assert.deepEqual(await press(), [], "it has just come: a press meant for something else approves nothing");
+          clock += 1100;
           assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha(text)]], JSON.stringify(text));
         }
         // It changes while it waits: a note by the button, and for a second a press does nothing.
@@ -870,7 +888,6 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         await show("# Plan 4");
         findNode(view.render(cx), "plan-scroll").handlers.wheel({}, cx);
         assert.equal(note(), null);
-        view.viewMode = "studio";
         clock += 1100;
         // The engine saw a newer plan first: its words, the new plan, and the button still there.
         globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again." }), stderr: "" };
@@ -882,7 +899,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         assert.ok(findNode(refused, "approve-run"));
         clock += 1100;
         assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Plan 5")]]);
-        // A file that cannot be read shows no old text and approves what was proposed.
+        // A file that cannot be read shows no old text, and nobody can approve what they cannot read.
+        const pressed = () => { execCalls.length = 0; view.approvePlan(view.viewState(), cx); return [view.busyAction, ...execCalls.filter(([, a]) => a[0] === "approve")]; };
+        const unread = () => { const tree = view.render(cx); assert.equal(findNode(tree, "approve-run"), null); assert.equal(findNode(tree, "plan-again").children[0], "Try again"); assert.deepEqual(pressed(), [null]); };
         const { promise, reject } = Promise.withResolvers();
         globalThis.__testPlanText = promise;
         view.syncPlanFile(PLAN, cx);
@@ -890,8 +909,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         await wait();
         clock += 1100;
         assert.equal(view.planText, null);
-        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        unread();
         // Still unreadable, and another plan is proposed: that is an update too.
+        findNode(view.render(cx), "view-plan").handlers.click({}, cx); // looked at: the note about the change before is gone
         assert.equal(note(), null);
         waiting({ planSha: sha("proposed again") });
         const again = Promise.reject(new Error("not UTF-8"));
@@ -915,13 +935,10 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         waiting({ planSha: null });
         view.planPath = PLAN.planFile;
         view.planText = null; // it could not be read
-        execCalls.length = 0;
-        findNode(view.render(cx), "approve-run").handlers.click({}, cx);
-        await wait();
-        assert.deepEqual(execCalls.find(([, a]) => a[0] === "approve")[1], ["approve", "s-live"], "no sha known: neither the flag nor an empty value");
+        unread(); // also when no sha is known
         // While the plan is still loading Approve waits, in words too; loading always ends.
         const button = () => { const n = findNode(view.render(cx), "approve-run"); return [n.children[0], n.ops.accessibility_label[0]]; };
-        const planBody = () => { view.viewMode = "plan"; const tree = view.render(cx); view.viewMode = "studio"; return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
+        const planBody = () => { const tree = view.render(cx); return findNode(tree, "plan-md-0")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
         const READY = ["Approve and run", "Approve and run"], LOADING = ["Loading the plan…", "Loading the plan"];
         const start = (file) => { // the quest comes on screen, its plan is being read
           waiting();
@@ -940,20 +957,21 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
           read.resolve("# This quest");
           await wait();
           assert.deepEqual([button(), planBody()], [READY, "# This quest"]);
+          assert.deepEqual(await press(), [], "it has just come");
+          clock += 1100;
           assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# This quest")]]);
           read.giveUp();
           assert.equal(view.planText, "# This quest", "the time limit is only for a plan that did not come");
         }
         start().reject(new Error("not UTF-8"));
         await wait();
-        assert.deepEqual(button(), READY, "a plan that cannot be shown can still be approved");
+        unread();
         assert.match(planBody(), /^\*Could not read/);
         const hung = start();
         view.syncPlanFile(PLAN, cx); // the next poll
         assert.deepEqual(button(), LOADING);
         hung.giveUp();
-        assert.deepEqual(button(), READY, "a read that hangs counts as failed");
-        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        unread(); // a read that hangs counts as failed
         hung.resolve("# Late but here");
         await wait();
         assert.deepEqual([planBody(), Boolean(note())], ["# Late but here", true], "it came after all: shown, with the note and the rest");
@@ -971,12 +989,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         view.planFor = "s-before";
         assert.deepEqual(button(), READY);
 
-        // A small job has no Council to revise its plan.
         const words = () => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(view.render(cx), "plan-approval")); return out.join(" "); };
         waiting();
-        assert.match(words(), /the Council will revise the plan/);
-        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, plan: { ...view.snapshot.selected.plan, smallJob: true } } };
-        assert.match(words(), /the coordinator will revise the plan/);
+        assert.match(words(), /To change something, (?:mark it in the plan or )?write below\./);
       } finally {
         Date.now = realNow;
         delete globalThis.__testPlanText;
@@ -1179,7 +1194,7 @@ test("real swarm_plan via the CLI: the coordinator terminal comes from members.j
     assert.ok(planOut);
     const snap = call("studio", "real1", tmp, "t77");
     assert.equal(snap.selected.coordinatorTerminal, "t77");
-    const sel = { ...snap.selected, posts: [{ seq: 1, from: "dev", kind: "done", text: "done" }] };
+    const sel = { ...snap.selected, plan: { ...snap.selected.plan, stage: "keep" }, posts: [{ seq: 1, from: "dev", kind: "done", text: "done" }] };
     assert.equal(questSummary(sel, [], ["t77"]).complete, true, "coordinator chat gets the button");
     assert.equal(questSummary(sel, [], ["t5"]).complete, false, "another chat does not");
     // the index row falls back to the members coordinator terminal too

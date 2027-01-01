@@ -410,17 +410,22 @@ export function whoAmong(list, terminal) {
 export const FILE_OWNER_OPS = new Set(["take", "release"]);
 /** The pause's file ops (see "the pause"): a helper has no terminal and an agent may be in no quest. Never a continue. */
 export const PAUSE_OPS = new Set(["pause", "used", "refused"]);
-const FILE_OPS = new Set(["open", "new", "select", "close", ...FILE_OWNER_OPS, ...PAUSE_OPS]);
+/** The side panel's width (width.js): any terminal may read it or put the person's back; only a terminal may set it. */
+export const SIZE_OPS = new Set(["size"]);
+const FILE_OPS = new Set(["open", "new", "select", "close", ...FILE_OWNER_OPS, ...PAUSE_OPS, ...SIZE_OPS]);
+const sizeOk = (r) => /^[0-9a-f]{16}$/.test(r.ref ?? "") && (r.width === undefined || r.width === "back"
+  || Boolean(r.terminal && typeof r.terminal === "string") && (["phone", "half"].includes(r.width) || Number.isInteger(r.width) && r.width > 0 && r.width < 100000));
 
 /** A request FILE as the header acts on it: only known fields, `fromFile: true`, and identity from `who` (whoAmong over
  *  members.json for req.terminal), never from the file's own by/quest/role/name. take/release need a quest member; an
  *  open by a terminal in no quest keeps `by` (the terminal) only so its own tab can be named. Null when dropped. */
 export function trustedAsk(req, who, questTitle) {
-  if (!isObj(req) || !FILE_OPS.has(req.op)) return null;
+  if (!isObj(req) || !FILE_OPS.has(req.op) || SIZE_OPS.has(req.op) && !sizeOk(req)) return null;
   const str = (v, n = 4096) => (typeof v === "string" && v ? v.slice(0, n) : undefined);
   const base = { op: req.op, id: str(req.id, 200), at: typeof req.at === "number" ? req.at : undefined, terminal: str(req.terminal, 200), space: str(req.space, 200),
     session: str(req.session, 200), url: str(req.url), canvas: str(req.canvas), why: str(req.why, 200),
-    ...(PAUSE_OPS.has(req.op) ? { key: str(req.key, 300), tried: str(req.tried, 80), helper: str(req.helper, 80) } : {}), fromFile: true };
+    ...(PAUSE_OPS.has(req.op) ? { key: str(req.key, 300), tried: str(req.tried, 80), helper: str(req.helper, 80) } : {}),
+    ...(SIZE_OPS.has(req.op) ? { width: req.width, asked: req.asked === true || undefined, ref: req.ref } : {}), fromFile: true };
   for (const k of Object.keys(base)) if (base[k] === undefined) delete base[k];
   if (who) return { ...base, ...who, ...(typeof questTitle === "string" ? { questTitle: questTitle.slice(0, 120) } : {}) };
   if (FILE_OWNER_OPS.has(req.op) || (PAUSE_OPS.has(req.op) && req.op !== "pause" && !base.terminal)) return null;

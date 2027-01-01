@@ -509,8 +509,11 @@ if want v3 || want codex; then
   until_ '[ "$(other_text name)" = x ]' 3 || { note "Enter or x didn't land: again, primed"; keys 56:shift enter; sleep 0.4; keys "text:x"; until_ '[ "$(other_text name)" = x ]' 3 || true; }
   [ "$(other_text name)" = x ] && ok "Enter on the empty field gave it the keyboard: x landed there" || fail "the field didn't take the keyboard: others $(d "d['dialog']['others']"), composer \"$(d 'd["composer"]["text"]')\""
   DLG=$(d 'd["dialog"]["id"]')
-  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" dialog_answer "{\"dialog\": \"$DLG\", \"cancelled\": true}" >>"$LOG" 2>&1 || fail "another client's answer"
-  expect '[ "$(d "d[\"dialog\"]")" = null ]' "another client cancels the card: it goes" 5
+  REFUSED=$("$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" dialog_answer "{\"dialog\": \"$DLG\", \"cancelled\": true}" 2>&1); echo "$REFUSED" >>"$LOG"
+  case $REFUSED in *"Answering a question is the person's"*) ok "another client can't answer a question" ;; *) fail "another client's answer: $REFUSED" ;; esac
+  [ "$(d 'd["dialog"]["id"]')" = "$DLG" ] && ok "the card is still there" || fail "the card went away"
+  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" abort >>"$LOG" 2>&1 || fail "another client's Stop"
+  expect '[ "$(d "d[\"dialog\"]")" = null ]' "another client stops the turn: the card goes" 5
   keys "text:hi"
   until_ '[ "$(d "\"hi\" in d[\"composer\"][\"text\"]")" = true ]' 3 || { note "hi didn't land: again, primed"; keys 56:shift "text:hi"; until_ '[ "$(d "\"hi\" in d[\"composer\"][\"text\"]")" = true ]' 3 || true; }
   [ "$(d '"hi" in d["composer"]["text"]')" = true ] && ok "the keyboard is back in the composer: typing lands there" || fail "typed into nothing: the composer has \"$(d 'd["composer"]["text"]')\""
@@ -532,7 +535,7 @@ if want v3 || want codex; then
   expect '[ "$(d "d[\"dialog\"]")" = null ]' "Enter in the field submits: nothing is left unanswered" 5
   expect '[ "$(phase)" = idle ] && agent_log codex | grep -q "\"billing\""' "Codex got Postgres and billing" 15
 
-  step "codex: Esc in an Other field hands the keyboard back; Esc in the composer cancels the card"
+  step "codex: Esc in an Other field hands the keyboard back; Esc in the composer closes the card, then stops"
   send_text "ask me"
   open_dialog questions "a questions card"
   ask_key enter '[ "$(qcursor)" = 1:0 ]' "Enter picks Postgres and moves on to the free-text question"
@@ -540,7 +543,10 @@ if want v3 || want codex; then
   keys esc
   until_ '[ "$(other_focus)" = null ]' 3 || { note "esc didn't land: again, primed"; keys 56:shift esc; until_ '[ "$(other_focus)" = null ]' 3 || true; }
   [ "$(d 'd["dialog"] is not None and d["dialog"]["otherFocus"] is None')" = true ] && ok "Esc in the field hands the keyboard back; the card stays open" || fail "after Esc: dialog $(d 'd["dialog"]')"
-  ask_key esc '[ "$(d "d[\"dialog\"]")" = null ]' "Esc in the composer cancels the card"
+  ask_key esc '[ "$(d "d[\"dialog\"]")" = null ]' "Esc in the composer closes the card in the chat"
+  ask_key esc '[ "$(phase)" = idle ]' "Esc again is Stop" # the pin keeps the question; Codex waited for it
+  # Left open, it would go along with the next message, and the fake Codex would read those words as a script.
+  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" new_session >>"$LOG" 2>&1 || fail "a new session"
   expect '[ "$(phase)" = idle ]' "done" 15
 
   step "codex: an MCP form with no fields: Space does nothing, Enter accepts it"

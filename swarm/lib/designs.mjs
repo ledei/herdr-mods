@@ -27,7 +27,7 @@ export function designsSha(dir) {
 const slugOf = (board) => board.replace(/\.dc\.html$/, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
 /** The canvas folder: the one holding canvas.json, or its project/ child (a Claude Design export). */
-function canvasRoot(canvas) {
+export function canvasRoot(canvas) {
   if (typeof canvas !== 'string' || !path.isAbsolute(canvas)) throw new Error('canvas must be an absolute path to a canvas folder');
   for (const c of [canvas, path.join(canvas, 'project')]) if (fs.existsSync(path.join(c, 'canvas.json'))) return c;
   throw new Error(`canvas "${canvas}" has no canvas.json`);
@@ -44,16 +44,71 @@ function newestShot(root, name) {
   return hit ? path.join(dir, hit) : null;
 }
 
-/** `late` marks one that came after the approval. `keep` gets the saved one this would replace, and throws when it has to stay. */
-export function addDesign(dir, { canvas, board, title, png, late = false, keep = () => {}, now = new Date().toISOString() }) {
+const shaOf = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+
+/** The board as it is now, with its picture: { root, name, base, sha, source, old }. `source` is the bytes of `png`, else of the newest shot, or null; `old` says that the board was changed after it. */
+function boardNow({ canvas, board, png }) {
   const root = canvasRoot(canvas);
   const name = String(board ?? '').replace(/\.dc\.html$/, '');
   if (!/^[\w][\w .-]*$/.test(name)) throw new Error(`board "${board}" is not a board name`);
   const boardFile = path.join(root, `${name}.dc.html`);
   if (!fs.existsSync(boardFile)) throw new Error(`Board "${name}" does not exist in ${root}`);
-  const sha = crypto.createHash('sha256').update(fs.readFileSync(boardFile)).digest('hex');
+  const sha = shaOf(fs.readFileSync(boardFile));
   const base = slugOf(name);
   if (!base) throw new Error(`board "${board}" is not a board name`);
+  let source = null;
+  let shot = png;
+  if (png) {
+    if (!fs.existsSync(png)) throw new Error(`png "${png}" does not exist`);
+    source = readPng(png, { follow: true });
+    if (!source) throw new Error(`png "${png}" is not a PNG image (a .png file that starts with the PNG signature)`);
+  } else {
+    shot = newestShot(root, name);
+    source = shot && readPng(shot, { follow: false }); // the canvas is agent-writable: a link or a non-PNG shot is skipped
+  }
+  const changed = (f) => fs.statSync(f).mtimeMs;
+  return { root, name, base, sha, source, old: Boolean(source) && changed(shot) < changed(boardFile) };
+}
+
+/** Writes a picture into the quest's designs folder and returns its path from the quest folder. */
+function savePicture(dir, name, source) {
+  const designs = designsDir(dir, { create: true });
+  if (!designs) throw new Error(`${path.join(dir, 'designs')} is not a plain folder (a link?): remove it and add the design again`);
+  const dest = path.join(designs, name);
+  fs.rmSync(dest, { force: true }); // a link planted at the destination is removed, never written through
+  fs.writeFileSync(dest, source, { flag: 'wx' });
+  return `designs/${name}`;
+}
+
+/** A board the person is asked about: { title, canvas, board, sha, picture, pictureSha }, with a picture of its own that nothing later changes. Saves no design. */
+export function freezeDesign(dir, { canvas, board, title, png }) {
+  const { root, name, base, sha, source, old } = boardNow({ canvas, board, png });
+  if (old) throw new Error(`Not asked: the picture of "${name}" is older than the board, so the person would see something else than what they approve. Take a new picture of the board, then ask again.`);
+  const pictureSha = source && shaOf(source);
+  return {
+    title: oneLine(title) || name, canvas: root, board: `${name}.dc.html`, sha,
+    picture: source && path.join(dir, savePicture(dir, `asked-${base}-${shaOf(`${sha} ${pictureSha}`).slice(0, 12)}.png`, source)), pictureSha,
+  };
+}
+
+/** What `add` saves for a yes to this question: the frozen picture, null without one. Throws when it is not what they saw. */
+function picturedThen({ picture, pictureSha }) {
+  if (!picture) return null;
+  const source = readPng(picture, { follow: false });
+  if (!source || shaOf(source) !== pictureSha) throw new Error(CHANGED);
+  return source;
+}
+const CHANGED = 'The design has changed, ask again: herdr-swarm design <swarm_id> ask.';
+
+/**
+ * `late` marks one that came after the approval. `keep` gets the saved one this would replace, and throws when it has to stay.
+ * `asked` is what the person said yes to in their post `personPost`, from freezeDesign: exactly that is saved, or nothing.
+ */
+export function addDesign(dir, { canvas, board, title, png, late = false, keep = () => {}, asked = null, personPost, now = new Date().toISOString() }) {
+  const is = boardNow({ canvas, board, png });
+  const { root, name, base, sha } = is;
+  if (asked && asked.sha !== sha) throw new Error(CHANGED);
+  const source = asked ? picturedThen(asked) : is.source;
   const before = readDesigns(dir);
   const same = (d) => d.board === `${name}.dc.html` && d.canvas === root; // adding the same board again replaces it
   const mine = before.find(same);
@@ -62,25 +117,8 @@ export function addDesign(dir, { canvas, board, title, png, late = false, keep =
   const taken = new Set(before.filter((d) => !same(d)).map((d) => d.slug));
   let slug = mine?.slug ?? base;
   for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
-  let source = null;
-  if (png) {
-    if (!fs.existsSync(png)) throw new Error(`png "${png}" does not exist`);
-    source = readPng(png, { follow: true });
-    if (!source) throw new Error(`png "${png}" is not a PNG image (a .png file that starts with the PNG signature)`);
-  } else {
-    const shot = newestShot(root, name);
-    source = shot && readPng(shot, { follow: false }); // the canvas is agent-writable: a link or a non-PNG shot is skipped
-  }
-  let snapshot = null;
-  if (source) {
-    const designs = designsDir(dir, { create: true });
-    if (!designs) throw new Error(`${path.join(dir, 'designs')} is not a plain folder (a link?): remove it and add the design again`);
-    snapshot = `designs/${slug}.png`;
-    const dest = path.join(designs, `${slug}.png`);
-    fs.rmSync(dest, { force: true }); // a link planted at the destination is removed, never written through
-    fs.writeFileSync(dest, source, { flag: 'wx' });
-  }
-  const entry = { slug, title: oneLine(title) || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot, ...(late ? { late } : {}) };
+  const snapshot = source ? savePicture(dir, `${slug}.png`, source) : null;
+  const entry = { slug, title: asked?.title || oneLine(title) || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot, ...(late ? { late } : {}), ...(asked ? { personPost } : {}) };
   const all = before.filter((d) => !same(d));
   all.push(entry);
   if (mine?.snapshot && mine.snapshot !== snapshot) removeSnapshot(dir, mine.snapshot); // a re-add without a png must not orphan the old one

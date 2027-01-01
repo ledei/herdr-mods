@@ -224,7 +224,10 @@ test('approve with the sha of another plan than the proposed one is refused and 
   const s = await proposed();
   const seen = shaOf(s.planFile);
   assert.equal(seen, s.plan(s.id).council.planSha);
-  fs.appendFileSync(s.planFile, step(3, 'late', 'ui-dev', 'docs/', 'd'));
+  const change_file = path.join(s.tmp, 'draft.md');
+  fs.writeFileSync(change_file, GOOD + step(3, 'late', 'ui-dev', 'docs/', 'd'));
+  await s.srv.callTool('swarm_plan', { swarm_id: s.id, title: 'Q', change: 'a step for the docs', change_file, on: 1 });
+  await s.make('t11').callTool('swarm_post', { swarm_id: s.id, from: 'map', text: 'v2 fine, I read it all' });
   assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: s.id })).ok, true);
   const before = [s.plan(s.id), s.posts(s.id).length];
   await assert.rejects(s.srv.approve(s.id, { sha: seen }), /changed after you opened it.*Approve again/s);
@@ -375,8 +378,8 @@ test('a post is judged by the plan as it is when it is saved, not as it was befo
   const s = await proposed();
   await s.add(s.id, 'risk');
   const post = () => s.srv.callTool('swarm_post', { swarm_id: s.id, from: 'map', to: ['risk'], text: 'more' });
-  for (let i = 0; i < 4; i++) await post();
-  await assert.rejects(post(), /4 .*posts/, 'the cap before approval');
+  for (let i = 0; i < 10; i++) await post();
+  await assert.rejects(post(), /10 .*posts/, 'the cap before approval');
   const lock = path.join(s.appHome, 'data', 'herdr-swarm', '.locks', s.id);
   const real = fs.renameSync;
   fs.renameSync = (from, to) => { // another process approves just before this one gets the lock

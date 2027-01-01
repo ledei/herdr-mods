@@ -99,7 +99,7 @@ const actions = {
 const WRITES = new Set(['pick', 'prop', 'unprop']); // archive writes canvas.json, which the watcher reports
 
 export function mountGroups(ctx) {
-  const { registry, broadcast: emit, shellAlive } = ctx;
+  const { registry, broadcast: emit, shellAlive, go } = ctx;
   const canvasOf = (ref) => registry.get(ref) || fail(404, 'unknown canvas: open it first with POST /__atelier/open {path}');
 
   const gets = {
@@ -121,14 +121,16 @@ export function mountGroups(ctx) {
       return out;
     }),
     // {canvas, action:"restoreCheckpoint", id}: a checkpoint of how things are now first, then every board back.
-    // {canvas, action:"compare", file, ts}: the shell shows that version beside the board, read-only.
-    '/__agent/version': (c, b) => {
+    // {canvas, action:"compare", file, ts}: every open view shows that version beside the board, read-only;
+    // the one on the person's screen moves there when it may (go.mjs): {shown, moved, note?: why not}.
+    '/__agent/version': async (c, b, req) => {
       if (b.action === 'compare') {
         c.file(b.file);
         if (typeof b.ts !== 'string' || !TS_RE.test(b.ts)) fail(400, 'bad ts');
         if (!versionFile(c.dir, b.file, b.ts)) fail(404, 'no such version');
         emit({ type: 'compare', canvas: c.id, file: b.file, ts: b.ts });
-        return { file: b.file, ts: b.ts, shown: shellAlive(c.id) };
+        const shown = shellAlive(c.id);
+        return { file: b.file, ts: b.ts, shown, ...await go.compared(c, go.who(req), { file: b.file, ts: b.ts }) };
       }
       if (b.action !== 'restoreCheckpoint') fail(400, 'action must be restoreCheckpoint or compare');
       return c.locked(() => {
@@ -151,7 +153,7 @@ export function mountGroups(ctx) {
     const table = req.method === 'GET' ? gets : req.method === 'POST' ? posts : {};
     if (!Object.hasOwn(table, url.pathname)) return false;
     const run = req.method === 'GET' ? Promise.resolve().then(() => table[url.pathname](canvasOf(url.searchParams.get('canvas')), url.searchParams))
-      : readJson(req).then((b) => table[url.pathname](canvasOf(b.canvas), b));
+      : readJson(req).then((b) => table[url.pathname](canvasOf(b.canvas), b, req));
     run.then((out) => sendJson(res, 200, out), (e) => {
       if (res.headersSent) return res.end();
       sendJson(res, e.status || 500, { error: String(e.message || e), ...(e.extra || {}) });

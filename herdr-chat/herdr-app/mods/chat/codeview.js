@@ -11,7 +11,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme } from "herdr";
 import { alpha, codeLine, monoFont, spansText } from "./util.js";
-import { LINE_H, OUT_LINE_H, codeCard, markdown, outputFrame, outputLines } from "./rich.js";
+import { LINE_H, OUT_LINE_H, codeCard, holdChatText, markdown, outputFrame, outputLines } from "./rich.js";
 import { LineSelect } from "./selection.js";
 
 export const owners = new Map(); // owner id → the chat view (main.js)
@@ -22,7 +22,7 @@ export class CodeView extends View {
   init(props, cx) {
     this.p = props ?? {};
     if (this.p.markdown != null) return;
-    this.select = new LineSelect(cx, (cx) => this.changed(cx));
+    this.select = new LineSelect(cx, (cx) => this.changed(cx), () => owners.get(this.p.owner)?.pinCard.takesPress);
     owners.get(this.p.owner)?.codeSel?.set(this.p.key, this.select); // the E2E's chat.codesel command
   }
 
@@ -44,7 +44,11 @@ export class CodeView extends View {
 
   render() {
     const p = this.p;
-    if (p.markdown != null) return markdown(p.id, p.markdown, (url, cx) => owners.get(p.owner)?.openLink(url, cx));
+    if (p.markdown != null) {
+      const card = owners.get(p.owner)?.pinCard;
+      holdChatText(card?.holds, card?.chatMark);
+      return markdown(p.id, p.markdown, (url, cx) => owners.get(p.owner)?.openLink(url, cx));
+    }
     const t = theme();
     const key = p.key;
     const owner = () => owners.get(p.owner);
@@ -71,7 +75,7 @@ const OUT_PAD_X = 10, OUT_CAP = 400; // lines shown (the rest: "Show all" fetche
 export class OutputView extends View {
   init(props, cx) {
     this.p = props ?? {};
-    this.select = new LineSelect(cx, (cx) => this.changed(cx));
+    this.select = new LineSelect(cx, (cx) => this.changed(cx), () => owners.get(this.p.owner)?.pinCard.takesPress);
     owners.get(this.p.owner)?.codeSel?.set(this.p.key, this.select); // the E2E's chat.codesel command
   }
 

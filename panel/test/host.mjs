@@ -1,5 +1,6 @@
 // Herdr's modules, faked, so a test can run the real panel-header and drivebar.js in node. Elements record what was
-// chained on them: {kind, args, calls: [[name, ...args]], kids}. `host` holds what the mod sees and what it did.
+// chained on them: {kind, args, calls: [[name, ...args]], kids}. `host` holds what the mod sees and what it did. A test may
+// set host.onRun(name, args) (a command that does something), host.onWrite(file, text, expected) and host.options.
 import { registerHooks } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,12 +34,12 @@ const MODS = {
     export const shared = (k) => h.shared[k]; export const setShared = (k, v) => { h.shared[k] = v; };
     export const spaces = () => h.spaces; export const panes = () => h.panes; export const terminals = () => h.terminals;
     export const layout = () => h.layout; export const settings = () => ({ zoom: h.zoom }); export const theme = () => ({}); export const keys = () => [];
-    export const run = (...a) => { h.runs.push(a); }; export const notify = () => {}; export const openOverlay = () => {}; export const checking = () => false;
+    export const run = (...a) => { h.runs.push(a); h.onRun?.(...a); }; export const layoutOptions = () => h.options ?? {}; export const notify = () => {}; export const openOverlay = () => {}; export const checking = () => false;
     export const window = () => ({ visible: true }); export const appHome = () => h.home;
     export const hc = async (args) => { h.hc.push(args); return { code: 0, stdout: "", stderr: "" }; };
     export const watchFolder = () => new Promise(() => {});
-    export const readTextFile = async (f) => { if (h.unreadable?.has(f)) throw new Error("EIO"); return (f in h.files ? h.files[f] : null); }; export const writeTextFile = async (f, t) => { h.files[f] = t; };
-    export const exec = async (cmd, args) => ({ code: 0, stderr: "", stdout: cmd === "/bin/ls" ? [...new Set(Object.keys(h.files).filter((f) => f.startsWith(args[1] + "/")).map((f) => f.slice(args[1].length + 1).split("/")[0]))].join("\\n") : "" });`,
+    export const readTextFile = async (f) => { if (h.unreadable?.has(f)) throw new Error("EIO"); return (f in h.files ? h.files[f] : null); }; export const writeTextFile = async (f, t, expected) => { if (h.onWrite) return h.onWrite(f, t, expected); h.files[f] = t; };
+    export const exec = async (cmd, args) => (cmd === "/bin/mv" && args[0] in h.files && (h.files[args[1]] = h.files[args[0]], delete h.files[args[0]], h.unreadable?.delete(args[0])), { code: 0, stderr: "", stdout: cmd === "/bin/ls" ? [...new Set(Object.keys(h.files).filter((f) => f.startsWith(args[1] + "/")).map((f) => f.slice(args[1].length + 1).split("/")[0]))].join("\\n") : "" });`,
 };
 const LIB = new URL("../lib/", import.meta.url);
 registerHooks({

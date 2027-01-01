@@ -111,7 +111,8 @@ export type Ask =
       choices: PermissionChoice[];
       timeoutAt?: number;
     }
-  | { id: string; kind: "questions"; title: string; questions: Question[]; timeoutAt?: number };
+  /** `private`: the answer can be a secret, so it is never stored. */
+  | { id: string; kind: "questions"; title: string; questions: Question[]; private?: boolean; timeoutAt?: number };
 
 /** The core validates an answer against its ask before passing it on. */
 export type AskAnswer =
@@ -165,9 +166,10 @@ export type NormalizedEvent = Common &
      * somewhere else (the agent's TUI, another client). `skills`: the
      * skills it invokes, in order, when the adapter knows them; `text` is then
      * only what the person wrote after them. Without them the core checks
-     * `text` itself.
+     * `text` itself. `unproven`: the adapter's own copy, made as it sent the
+     * message: no sign yet that the agent has it (its first output is one).
      */
-    | { type: "user_message"; text: string; images: number; imageBlocks?: ImageBlock[]; source?: UserSource; from?: string; clientId?: string; skills?: SkillRef[] }
+    | { type: "user_message"; unproven?: boolean; text: string; images: number; imageBlocks?: ImageBlock[]; source?: UserSource; from?: string; clientId?: string; skills?: SkillRef[] }
     /** Custom (extension) message, shown as its own item. */
     | { type: "custom"; customType: string; text: string }
     | { type: "assistant_start" }
@@ -324,6 +326,8 @@ export type RateLimitInfo = {
 export type StartOptions = {
   /** Cross-provider `<conversation-checkpoint>` injected cleanly without mutating user bubbles. */
   checkpoint?: string | null;
+  /** The pin's start note (pins.ts START_NOTE): for the agent's instructions, else at the end of a new session's first message, never shown. Asked for each time it could go out: null while the installed chat screen can't show questions. */
+  note?: () => string | null;
 };
 
 export type StartInfo = {
@@ -341,6 +345,8 @@ export interface ProviderAdapter {
   readonly capabilities: Capabilities;
   /** Its tools for the shared classifier (host/tools.ts): names and the hooks only it needs. */
   readonly tools: ToolMap;
+  /** What tells one session from another; "file": the id can change within one (Claude Code). Default: the id. */
+  readonly sessionBy?: "id" | "file";
   /** The agent process is up. */
   readonly alive: boolean;
 
@@ -378,7 +384,8 @@ export interface ProviderAdapter {
   removeQueued?(id: string): Promise<boolean>;
   /** Stops the run. Fire and forget: `run_settled` follows. */
   abort(): void;
-  answer(askId: string, answer: AskAnswer): void;
+  /** False: the agent no longer waits for it, so it heard nothing. */
+  answer(askId: string, answer: AskAnswer): boolean | void;
 
   // ---- queries
   /** The normalized events that rebuild the current session's timeline. */

@@ -3,7 +3,7 @@
 // from shared "panel.active"). herdr draws only the strip on top (canvas, the agent the context goes to, full screen,
 // pop out); every canvas control lives in the page. The panel copy owns the sessions: it starts atelierd (shared,
 // leaves when no page or agent uses it) and atelier-web (quits when the person closes the panel, or with herdr).
-// Shared keys: panel.marks and panel.clearMarks (what agents drew, publishMarks), atelier.popped, atelier.full, atelier.dialog, herdr-browser.dialog, panel.closed, panel.active, atelier.tabs.
+// Shared keys: panel.marks and panel.clearMarks (what agents drew, publishMarks), atelier.popped, atelier.full, atelier.dialog, herdr-browser.dialog, panel.closed, panel.active, atelier.tabs, swarm.drawing and swarm.drawingAck (what a quest's drawing sends, and the Quest panel's answer).
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { exec, appHome, checking, theme, settings, shared, setShared, layout, run, closeOverlay, props, pickFolder, nextCommand, terminals } from "herdr";
@@ -64,6 +64,12 @@ export function formatAtelierStage(items, canvasPath) {
   return { text: lines.join("\n"), images };
 }
 
+/** The quest whose drawing this canvas is, <root>/<quest id>/drawing, both real paths; null for any other folder. root: where the quests are. */
+export function questOf(dir, root) {
+  const [id, name, ...more] = root && dir?.startsWith(`${root}/`) ? dir.slice(root.length + 1).split("/") : [];
+  return id && name === "drawing" && !more.length && id !== "archive" && !id.startsWith(".") ? id : null; // a closed quest is moved there, or renamed
+}
+
 async function readText(path) {
   try { return String(await readFile(path, "utf8")); } catch { return null; }
 }
@@ -99,6 +105,7 @@ export default class Atelier extends View {
     this.lastPublishedTabs = "";
     this.selectedHelperTab = null;
     this.shotTabs = new Map();
+    this.sends = new Map(); // ref → tab id: changes the Quest panel has not answered yet
     try { this.savedCanvases = JSON.parse(localStorage.getItem("atelier.canvases") ?? "{}") ?? {}; } catch { this.savedCanvases = {}; }
     this.note = null; // a short line in the strip ("Updating…")
     this.sync = N.initialSync();
@@ -414,6 +421,7 @@ export default class Atelier extends View {
       if (op) { this.shotTabs.set(op.ref, m.id); this.send_(op); } else log("shell snapshot request malformed");
     }
     else if (d?.type === "send-context") this.sendContextToChat(d, m.id, cx);
+    else if (d?.type === "quest-send") cx.spawn(() => this.sendToQuest(d, m.id));
     else log(`shell event type=${typeof d?.type === "string" ? d.type.replace(/[^\w.-]/g, "").slice(0, 32) : typeof d?.type}`);
   }
 
@@ -513,6 +521,38 @@ export default class Atelier extends View {
         }
       });
     }
+  }
+
+  // ---- what the person chose in a quest's drawing, to the Quest panel ----
+
+  // Only what shell/board-send.js checked gets here. The quest is the folder the canvas lies in, whatever the board says.
+  // The page says which canvas it is (canvas): the tab may have another one by now, before the old page is gone.
+  async sendToQuest({ ref, canvas, v, changes, at }, tabId) {
+    this.sends.set(ref, tabId);
+    const dir = () => { const c = this.tabs.get(tabId)?.canvas; return c && c.id === canvas ? c.dir : null; };
+    const other = () => this.sent(ref, false, "Atelier could not confirm that this drawing is in the canvas that is open. Load the canvas again, then send again");
+    try {
+      const root = (await exec("/bin/realpath", [`${appHome()}/data/herdr-swarm`])).stdout.trim();
+      if (!dir()) return other();
+      const swarmId = questOf(dir(), root);
+      if (!swarmId) return this.sent(ref, false, "This canvas is not a quest's drawing");
+      if ((await readText(`${root}/${swarmId}/plan.json`)) === null) return this.sent(ref, false, "This quest is closed");
+      if (!dir()) return other(); // reading took a moment
+      setShared("swarm.drawing", { ref, swarmId, v, changes, at });
+      const r = await exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", "--active"], { timeout: 4000 });
+      if (r.code) throw new Error(r.stderr);
+    } catch (e) {
+      log(`quest panel didn't open: ${String(e?.message ?? e).split("\n")[0]}`);
+      if (shared("swarm.drawing")?.ref === ref) setShared("swarm.drawing", null); // no card after a no
+      this.sent(ref, false, "The Quest panel could not be opened");
+    }
+  }
+
+  // The answer, to the page that asked. A tab that is gone gets none: the helper would give it to the page that shows now.
+  sent(ref, ok, why) {
+    const id = this.sends.get(ref);
+    this.sends.delete(ref);
+    if (this.tabs.has(id)) this.send_({ op: "jsAsync", id, ref: "quest-sent", code: "return window.__atelierSent ? window.__atelierSent(ref, ok, why) : false", args: { ref, ok, why } });
   }
 
   // ---- views: panel, popped (atelier-web's own window), full (the panel alone in herdr's window) ----
@@ -707,6 +747,8 @@ export default class Atelier extends View {
   // herdr draws its own dialogs, popups and menus under the native view: ask which overlays are open, off the UI
   // thread (exec), and hide or show the page as soon as that changes, not at the next tick.
   pollOverlays(cx) {
+    const ack = shared("swarm.drawingAck"); // also while the Quest panel has Atelier's place
+    if (this.sends.has(ack?.ref)) this.sent(ack.ref, ack.ok === true, typeof ack.why === "string" ? ack.why : "");
     if (!this.stopped && this.sock) {
       let changed = this.syncPanelTabs(cx);
       this.clearedMarks();
