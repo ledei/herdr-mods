@@ -1081,3 +1081,34 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
     assertTriggerAllowsPopoverPress(rowMenuPop, "renderRowMenu");
   });
 });
+
+describe("a live Claude chat has the name Claude gave it", () => {
+  const merged = ({ tab, title = "i think we should wait with the other one", provider = "claude", named = true, titles = {} }) => {
+    const { liveSessions } = normalizeLiveSessions({
+      agents: [{ address: "t1", pane: "p1", tab: "tab1", space: "sp1", status: "idle", app: provider, title }],
+      terminals: [{ address: "t1", state: "live", status: "idle", labels: { "herdr-chat.provider": provider, "herdr-chat.session": "s1" } }],
+      panes: [{ pane: "p1", terminal: "t1", tab: "tab1", cwd: "/Users/me/repo", title }],
+      spaces: [{ id: "sp1", name: "repo", folder: "/Users/me/repo", tabs: [{ id: "tab1", ...tab }] }],
+    });
+    const disk = { key: `${provider}:s1`, provider, sessionId: "s1", title: "Plan the move", ...(named ? { named } : {}), modifiedAt: 1 };
+    return mergeLiveAndClosed({ liveSessions, diskSessions: [disk], state: { titles } }).live[0].title;
+  };
+
+  it("shows it over a message, also when the chat named its tab after that message", () => {
+    assert.equal(merged({ tab: { name: "1", named: false } }), "Plan the move");
+    assert.equal(merged({ tab: { name: "i think we should wait with the…", named: true } }), "Plan the move");
+    assert.equal(merged({ title: "yes do it", tab: { name: "yes do it", named: true } }), "Plan the move");
+    assert.equal(merged({ tab: { name: "claude", named: true } }), "Plan the move");
+  });
+
+  it("keeps a name the person gave the tab or the row", () => {
+    assert.equal(merged({ tab: { name: "My tab", named: true } }), "My tab");
+    assert.equal(merged({ tab: { name: "1", named: false }, titles: { "claude:s1": "My row" } }), "My row");
+  });
+
+  it("leaves chats without such a name as they were", () => {
+    const tab = { name: "1", named: false };
+    assert.equal(merged({ tab, named: false }), "i think we should wait with the other one");
+    assert.equal(merged({ tab, provider: "codex", named: false }), "i think we should wait with the other one");
+  });
+});

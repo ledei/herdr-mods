@@ -285,6 +285,14 @@ export function normalizeLiveSessions({
     const quietSpace = !rawSpaceName || rawSpaceName === "~" || rawSpaceName.toLowerCase() === "documents";
     const folderName = shortFolderLabel(cwd, defaultFolder) || (quietSpace ? "" : rawSpaceName);
     const title = labels.get(a.address) || cleanAgentTitle(a.title) || a.tab_name || a.space_name || "Session";
+    const tab = sp?.tabs?.find((t) => t.id === a.tab);
+    // herdr-chat names the tab itself, after the chat's title (cut with "…") or the agent: only another name is the person's.
+    const titleChosen = Boolean(
+      tab?.named &&
+        title === tab.name &&
+        !title.endsWith("…") &&
+        ![cleanAgentTitle(a.title), a.program?.name, a.program?.key, provider].includes(title),
+    );
     const changed = changedAt[a.address]?.at ?? a.since ?? nowMs;
     const key = sessionId ? `${provider}:${sessionId}` : `live:${a.address}`;
 
@@ -302,6 +310,7 @@ export function normalizeLiveSessions({
       sessionId,
       resumeTarget,
       title,
+      titleChosen,
       cwd,
       folderName,
       cwdExists: true,
@@ -463,7 +472,7 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
         matchedDiskKey: disk.key || null,
         provider: normalizeProvider(live.provider || disk.provider),
         sessionId: live.sessionId || disk.sessionId,
-        title: live.title || disk.title || "",
+        title: (disk.named && !live.titleChosen && disk.title) || live.title || disk.title || "",
         cwd: live.cwd || disk.cwd || null,
         folderName: live.folderName ?? disk.folderName ?? "",
         cwdExists: live.cwdExists ?? disk.cwdExists ?? true,

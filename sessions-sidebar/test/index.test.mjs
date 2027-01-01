@@ -764,3 +764,42 @@ test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm s
     fs.rmSync(appHome, { recursive: true, force: true });
   }
 });
+
+test("a Claude chat has the name Claude gave it, as in the Claude app", () => {
+  const fakeHome = makeTempDir("herdr-sessions-names-home-");
+  const appHome = makeTempDir("herdr-sessions-names-app-");
+  try {
+    const dir = path.join(fakeHome, ".claude", "projects", "-Users-test-names");
+    const user = (text) => JSON.stringify({ type: "user", cwd: fakeHome, message: { content: text } });
+    const ai = (aiTitle) => JSON.stringify({ type: "ai-title", aiTitle });
+    const filler = (n) => Array.from({ length: n }, () => JSON.stringify({ type: "assistant", message: { content: "x".repeat(4000) } }));
+    const write = (id, lines, at) => writeFileWithMtime(path.join(dir, `${id}.jsonl`), `${lines.join("\n")}\n`, at);
+    const titles = () => new Map(indexSessions({ homeDir: fakeHome, appHome }).map((s) => [s.sessionId, s]));
+    const at = Date.now() - 100_000;
+    write("short", [user("please look at the thing"), ai("Fix the thing")], at);
+    write("long", [user("please look at it"), ...filler(80), ai("Found far up"), ...filler(9)], at); // about 36 KB from the end
+    write("mine", [user("hello"), JSON.stringify({ type: "custom-title", customTitle: "My own name" }), ...filler(20), ai("Not this")], at);
+    write("none", [user("no name yet")], at);
+    write("broken", [user("still here"), JSON.stringify({ type: "ai-title", aiTitle: 7 }), ai("  ")], at);
+    write("worker", [user('<swarm id="q" member="red"> read the code'), ai("Read the code")], at);
+
+    const first = titles();
+    assert.equal(first.get("short").title, "Fix the thing");
+    assert.equal(first.get("short").named, true);
+    assert.equal(first.get("long").title, "Found far up");
+    assert.equal(first.get("mine").title, "My own name", "a name the person chose goes first");
+    assert.equal(first.get("none").title, "no name yet");
+    assert.equal(first.get("none").named, undefined);
+    assert.equal(first.get("broken").title, "still here");
+    assert.equal(first.get("worker").isSubsession, true, "a name does not bring a helper's chat into the list");
+
+    // A long turn pushes the name out of reach: the known one stays. A new one replaces it.
+    write("short", [user("please look at the thing"), ai("Fix the thing"), ...filler(60)], at + 1000);
+    assert.equal(titles().get("short").title, "Fix the thing");
+    write("short", [user("please look at the thing"), ai("Fix the thing"), ...filler(60), ai("Another subject")], at + 2000);
+    assert.equal(titles().get("short").title, "Another subject");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(appHome, { recursive: true, force: true });
+  }
+});
