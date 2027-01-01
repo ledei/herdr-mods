@@ -474,6 +474,42 @@ test("a design that is not approved says why, and can be pressed again", async (
   assert.match(lineOf(view.render(cx)), /^The design was not approved The board changed Approve design$/);
 });
 
+/** Complete quest asks first: the press, a second's rest, and the press that answers. `id`: another answer. */
+const complete = async (view, id = "complete-yes") => { await press(view, "complete-quest"); await look(view); await press(view, id); };
+
+test("one press on Complete quest closes nothing: the line asks first, and a double press is no answer", async () => {
+  const view = await open(review());
+  await look(view);
+  await press(view, "complete-quest");
+  assert.match(lineOf(view.render(cx)), /^Close all agents\? The plan and the report are saved in your notes first\. Complete quest Not yet$/);
+  for (const id of ["complete-quest", "complete-yes", "complete-not-yet"]) if (byId(view.render(cx), id)) await press(view, id);
+  assert.deepEqual(sent("kill"), [], "these buttons came under the finger: they rest first");
+  assert.match(lineOf(view.render(cx)), /^Close all agents/, "nor does a double press take the question away");
+  await look(view);
+  await press(view, "complete-not-yet");
+  assert.match(lineOf(view.render(cx)), /^Ready for your review .* Complete quest$/, "Not yet takes the question away");
+  await look(view);
+  await complete(view);
+  assert.deepEqual(sent("kill").map((a) => JSON.parse(a[2])), [{ swarm_id: "q1", name: "all" }]);
+});
+
+test("the question on Complete quest goes when an agent is at work again, and words typed meanwhile are asked about", async () => {
+  const view = await open(review());
+  await look(view);
+  await press(view, "complete-quest");
+  await poll(view, review({ members: { build: works("builder") } }));
+  assert.match(lineOf(view.render(cx)), /still at work/);
+  await poll(view, review());
+  assert.match(lineOf(view.render(cx)), /^Ready for your review/);
+  await look(view);
+  await press(view, "complete-quest");
+  await look(view);
+  write(view, "one more");
+  await press(view, "complete-yes");
+  assert.deepEqual(sent("kill"), []);
+  assert.match(lineOf(view.render(cx)), /^Your message is not sent yet/);
+});
+
 test("Complete quest closes the quest, says what it does meanwhile, and says why when it is refused", async () => {
   const view = await open(review());
   await press(view, "complete-quest");
@@ -481,7 +517,7 @@ test("Complete quest closes the quest, says what it does meanwhile, and says why
   await look(view);
   let answer;
   reply = (a) => (a[1] === "swarm_kill" ? new Promise((r) => { answer = r; }) : null);
-  await press(view, "complete-quest");
+  await complete(view);
   assert.match(lineOf(view.render(cx)), /^Completing the quest Saving the plan and the report in your notes\./);
   answer({ code: 1, stdout: JSON.stringify({ ok: false, error: "Changes that nobody has saved are left in a worktree." }), stderr: "" });
   await rest();
@@ -495,7 +531,7 @@ test("Complete without saving rests when it comes: a press in its first second c
   const view = await open(review());
   await look(view);
   reply = (a) => (a[1] === "swarm_kill" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "The copy failed", noRecord: true }), stderr: "" } : null);
-  await press(view, "complete-quest");
+  await complete(view);
   reply = null;
   ran = [];
   await press(view, "close-without-saving");

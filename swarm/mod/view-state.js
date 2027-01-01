@@ -958,7 +958,7 @@ function waitOf(selected, workers, progress, list) {
  * The line about what waits for the person: { state, title, sub, bad, buttons }, the last button the one it is about. The
  * draw and the press both ask it, so a press means what was on the screen. `at`: is its document `open` on the Plan tab, is
  * that part `hidden`, what was not sent when they pressed (`unsent`: "box", or "held" for words that could not be sent), `busy`, `error` (what the last try said), and for a plan whether it is
- * `loading`, `unread` or `changed`, and can they `mark` words in it; `sent`: the yes to this design is on its way.
+ * `loading`, `unread` or `changed`, and can they `mark` words in it; `sent`: the yes to this design is on its way; `sure`: they pressed Complete quest once.
  */
 export function waitWords(w, at) {
   const { kind } = w, line = (state, title, sub, ...buttons) => ({ state, title, sub, bad: false, buttons: buttons.filter(Boolean) }), bad = (...a) => ({ ...line(...a), bad: true });
@@ -977,6 +977,7 @@ export function waitWords(w, at) {
     const [verb, end] = { plan: ["Approve", "the plan is built"], design: ["Approve", "the design is approved"], report: ["Complete", "the quest ends"] }[kind];
     return line("unsent", "Your message is not sent yet", `Send it first, or ${end} without it.`, { id: "wait-anyway", label: `${verb} without it`, plain: true, go: true }, at.unsent === "held" ? { id: "wait-back", label: "Put back" } : { id: "wait-send", label: "Send it" });
   }
+  if (at.sure) return line("sure", "Close all agents?", "The plan and the report are saved in your notes first.", { ...go(), id: "complete-yes" }, { id: "complete-not-yet", label: "Not yet", plain: true });
   if (at.error) return bad("error", { plan: "The plan was not approved", design: "The design was not approved", report: "The quest was not completed" }[kind], at.error, at.unsaved && { id: "close-without-saving", label: "Complete without saving", plain: true }, go());
   if (kind === "plan" && at.changed) return line("changed", w.version ? `Version ${w.version} is here` : "The plan was updated", "The plan changed while you were reading it.", go());
   if (kind === "plan" && w.wrote) return line("wrote", "You wrote about the plan", `If it changes, ${w.version ? `version ${w.version + 1}` : "the new one"} comes here. Until then you can still approve this one.`, go({ plain: true, label: w.version ? `Approve version ${w.version}` : "Approve this one" }));

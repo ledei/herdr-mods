@@ -157,6 +157,7 @@ export default class SwarmStudio extends View {
     this.restDrawn = 0; // when a button that was drawn resting has rested: draw it again then
     this.answered = null; // the card that was answered: its buttons stay off until it is gone
     this.boxRows = null; // what stands over the message box, under the cards (renderComposer)
+    this.sure = null; // what the line was about when they pressed Complete quest (waitNow's `of`), while it asks "Close all agents?"
     this.unsent = null; // { of, extra }: they pressed Approve, Complete or Close over words that are not sent, on the line or card `of` (waitNow, closeNow); `extra` goes with the close
     this.quotes = new Map(); // by quest: the parts of the plan their next message is about (designs-view.js, quoteOf)
     this.docParts = {}; // per document: its text cut in parts, kept until the text changes
@@ -1585,7 +1586,7 @@ export default class SwarmStudio extends View {
       open: there && !hidden, hidden, mark: w.kind === "plan" && this.canMark(st),
       busy: this.busyAction === { plan: "Approve plan", design: "Approve design", report: "Wrap up" }[w.kind], error: said, unsaved: Boolean(failed) && failed.noRecord !== false,
       loading: this.planLoading(), unread: this.planUnread(), changed: this.planNote, sent: w.kind === "design" && this.designSent === `${id}|${w.design.question}`,
-      unsent,
+      unsent, sure: Boolean(of) && this.sure === of,
     });
     // The notice over the line moves it when it comes or goes.
     return { ...words, kind: w.kind, of, face: words.buttons.length ? [w.kind, id, words.state, unsent || "", said ?? "", about, Boolean(st.alert || this.lastError)].join("|") : null };
@@ -1594,10 +1595,15 @@ export default class SwarmStudio extends View {
   /**
    * A press on the line's button that decides. Nothing while it rests or means something else than what was drawn, and not
    * over words of theirs that are not sent (`anyway`: they chose that). One press at a time (busyAction). `extra`: see closeQuest.
+   * Complete quest ends every agent, so it asks first, as the pill does. Only "without saving" and "without it" don't: they are answers already.
    */
   decide(st, cx, anyway = false, extra = {}) {
     const line = this.mayDecide(st);
     if (!line) return;
+    if (line.kind === "report" && line.state !== "sure" && !anyway && !extra.withoutRecord && !this.unsentIn(st)) {
+      this.sure = line.of;
+      return cx.notify();
+    }
     if (line.kind === "report") return this.closeQuest(st.swarmId, extra, cx, { where: "report", anyway });
     if (!anyway && this.unsentIn(st)) {
       this.unsent = { of: line.of };
@@ -1663,7 +1669,8 @@ export default class SwarmStudio extends View {
     const resting = !look && (Boolean(this.busyAction) || rests(this.onScreen.wait, line.face, Date.now()));
     const press = { "wait-look": (cx) => this.openWaiting(cx), "plan-again": (cx) => this.retryPlan(cx), "wait-anyway": (cx) => this.decide(st, cx, true, this.unsent?.extra),
       "wait-send": (cx) => { if (this.mayDecide(st)) this.sendBoardPost(cx); }, "wait-back": (cx) => { if (this.mayDecide(st)) this.putBack(st.swarmId, cx); },
-      "close-without-saving": (cx) => this.decide(st, cx, false, { withoutRecord: true }) };
+      "close-without-saving": (cx) => this.decide(st, cx, false, { withoutRecord: true }),
+      "complete-not-yet": (cx) => { if (this.mayDecide(st)) { this.sure = null; cx.notify(); } } };
     // A new plan says so in every state: as the title, or under it.
     const news = (el, words) => el.id("plan-updated").role("status").accessibility_label(words), inTitle = line.state === "changed", below = this.planNote && !inTitle;
     const newest = st.waits.version ? `Version ${st.waits.version} is here` : "The plan was updated";
@@ -1934,8 +1941,9 @@ export default class SwarmStudio extends View {
     }, active ? { color: "#34d399" } : {}).opacity(resting ? 0.45 : 1);
   }
 
-  /** The question about words that are not sent goes with the words, and with the line or the card they pressed. */
+  /** The question about words that are not sent goes with the words, and with the line or the card they pressed; "Close all agents?" with its line. */
   forgetAsked(st) {
+    if (this.sure && (st.empty || this.waitNow(st)?.state !== "sure")) this.sure = null;
     if (this.unsent && (st.empty || !this.unsentIn(st) || !this.unsent.of || ![this.waitNow(st)?.of, this.closeNow(st)?.of].includes(this.unsent.of))) this.unsent = null;
   }
 

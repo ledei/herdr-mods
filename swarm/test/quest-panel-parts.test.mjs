@@ -541,8 +541,7 @@ test("approve: Complete without saving stops over words that are not sent, and t
   for (const [what, write, button] of UNSENT) {
     const view = await open(reported("Done."));
     reply = (a) => (a[1] === "swarm_kill" ? COPY_FAILED : null);
-    await press(view, "complete-quest");
-    tree(view); await pass(1100);
+    for (const id of ["complete-quest", "complete-yes"]) { await press(view, id); tree(view); await pass(1100); }
     reply = null; ran = [];
     write(view);
     await press(view, "close-without-saving");
@@ -660,17 +659,17 @@ const [TYPED, , HELD] = UNSENT.map(([, write]) => write);
 const lineFailed = async () => { const view = await open(reported("Done.")); view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true }; await settled(view); return view; };
 const DESIGNED = quest({ plan: { council: { state: "drafting" } }, planNow: { version: null, steps: [], lines: {}, waiting: [], designReady: { title: "The page", board: "P.dc.html", canvas: "/c", picture: "/p.png", question: 7 } } });
 
-/** Every place that asks about words that are not sent: how it comes, the press that asked, and where its buttons stand. */
+/** Every place that asks about words that are not sent: how it comes, the press that asked, where its buttons stand, and the press that answers when that one asks first. */
 const PLACES = {
   "the plan line": [() => open(), "approve-run", LINE],
   "the design line": [() => open(DESIGNED), "approve-design", LINE],
-  "the report line": [() => open(reported("Done.")), "complete-quest", LINE],
+  "the report line": [() => open(reported("Done.")), "complete-quest", LINE, "complete-yes"],
   "the line after a failed save": [lineFailed, "close-without-saving", LINE],
   "the card Everyone is done": [() => ended(false), "wrapup-stop", CARD],
   "the card Not closed, Try again": [() => ended(true), "close-again", CARD],
   "the card Not closed, Close without saving": [() => ended(true), "close-without-saving", CARD],
 };
-for (const [what, [make, button, boxes]] of Object.entries(PLACES)) {
+for (const [what, [make, button, boxes, sure]] of Object.entries(PLACES)) {
   const [send, back, anyway] = boxes === LINE ? ["wait-send", "wait-back", "wait-anyway"] : ["close-send", "close-back", "close-anyway"];
   test(`second press: "Send it" on ${what} sends, and nothing else happens`, async () => {
     await secondPress(unsentOn(make, TYPED, button), send, { boxes, what });
@@ -703,7 +702,8 @@ for (const [what, [make, button, boxes]] of Object.entries(PLACES)) {
       for (const ms of [0, 100, 300, 400]) { await drawnFor(view, ms); await pressAll(view, boxes); }
       assert.deepEqual([engine(), view.composerInput.value(), view.notSent.size], [[], text, write === HELD ? 1 : 0], "none of the choices is taken");
     }
-    await secondPress(make, button, { boxes, what, answer: COPY_FAILED });
+    const asked = async () => { const view = await make(); await press(view, button); await settled(view); return view; };
+    await secondPress(sure ? asked : make, sure ?? button, { boxes, what, answer: COPY_FAILED });
   });
 }
 
@@ -766,9 +766,11 @@ test("second press: a notice over the line that goes moves the line up: it rests
   shown = calm; view.polling = false; view.refresh(cx); await rest();
   ran = [];
   await press(view, "complete-quest");
-  assert.deepEqual(kills(), []);
+  assert.match(textOf(byId(tree(view), "wait-line")), /^Ready for your review/, "it does not even ask");
   await settled(view);
   await press(view, "complete-quest");
+  await settled(view);
+  await press(view, "complete-yes");
   assert.equal(kills().length, 1);
 });
 
