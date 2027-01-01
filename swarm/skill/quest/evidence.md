@@ -71,7 +71,7 @@ Find everything first, then fix it once. Faults that are found and fixed one at 
 
 A second fix round is only for a serious fault that is left. The limit on fixes stays.
 
-With side quests the tool records one at a time: the merge, then the checker, then the prover. There the two look at the builder's branch before the merge and send plain messages. After the merge a checker and a prover each confirm the merged commit in short, with runs of their own, and that is what counts.
+With side quests the tool records one at a time: the merge, then the checker, then the prover. There only the checker can look at the builder's branch before the merge, and it sends a plain message; the prover comes after the checker. For both at once, ask @coordinator: only the main coordinator can start the second one then, without a step. Was something fixed before the merge? Merge, then record it with `do: "change"`, or the checker's result is refused as older code. After the merge checker and prover each confirm the merged commit in short, with runs of their own, and that is what counts.
 
 ## A proof
 

@@ -3116,7 +3116,7 @@ export function createServer({
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     if (side && planSha && side.sha !== planSha) throw new Error('The plan file changed while it was being proposed: propose again.');
-    const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council, after: side?.after }) : { failures: [], warnings: [] };
+    const check = planSha !== null ? checkPlanFile(text, { cwd: plan.cwd, platform, council, after: side?.after }) : { failures: [], warnings: [] };
     if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
     // With nobody left to ask, a text that was not sent is the next version, and the person sees who has not answered it.

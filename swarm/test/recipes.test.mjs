@@ -701,8 +701,11 @@ test('skill pages: every rule of the quest is still on one of them, however shor
     'only when someone can show it failing', 'security problem is always checked', 'acted on, or dismissed|"acted on"', 'hard to undo', 'judge made none of the versions', 'on a model that none of the rivals has', 'several times as much', 'good ideas from the others',
     'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so', 'read in each of them', 'two agents on two models', 'Any other key is refused', 'the step it is about', 'under "Needs you"']) assert.match(recipes, new RegExp(rule), rule);
   for (const rule of ['Wake only who has work', 'Long output goes to a file', 'A new job gets a fresh agent', 'gets its plan read', 'Never lower a level to save tokens', 'a second look after every code fix, and the full test run on the final commit']) assert.ok(recipes.includes(rule), rule);
-  for (const rule of ['Something to open, early', 'never pushed or installed unless the approved plan says so', 'Small steps, side by side', 'needs a reason there', 'A time when looking for faults ends', 'never ends a check that the level asks for', 'logs/later.md']) assert.ok(recipes.includes(rule), rule);
+  for (const rule of ['Something to open, early', 'never pushed or installed unless the approved plan says so', 'Small steps, side by side', 'needs a reason there', 'A time when looking for faults ends', 'never ends a check that the level asks for', 'logs/later.md', 'copy it to the project\'s notes']) assert.ok(recipes.includes(rule), rule);
   assert.match(page('evidence'), /once for each batch[^]*again on the final commit/);
+  // The tool starts only the checker before the merge, and takes its result after a fix only once the change is recorded.
+  for (const rule of ['only the checker can look at the builder\'s branch before the merge', 'only the main coordinator can start the second one then', 'record it with `do: "change"`, or the checker\'s result is refused']) assert.ok(page('evidence').includes(rule), rule);
+  assert.doesNotMatch(page('side-quests'), /by both at once/);
   assert.match(page('side-quests'), /Only you start challengers and answer findings/);
   for (const rule of ['Only agents with the role `challenger` count', 'only `"whole"` will do', 'what a challenger sends before that does not count for the plan']) assert.ok(page('recipes').includes(rule), rule);
   assert.match(page('side-quests'), /delivered while a finding that holds back the report has no answer names it/);

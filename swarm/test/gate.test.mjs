@@ -114,6 +114,15 @@ test('swarm_propose runs the plan check and moves archive to council', async () 
   void gen;
   fs.writeFileSync(h.planFile, `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/', 'ok')}`);
   await h.start({ swarm_id: swarmId, plan_file: h.planFile });
+  // An empty file is a plan that was read and says nothing: refused like one with only spaces.
+  const whole = fs.readFileSync(h.planFile);
+  for (const nothing of ['', ' \n']) {
+    fs.writeFileSync(h.planFile, nothing);
+    const empty = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+    assert.equal(empty.ok, false, JSON.stringify(nothing));
+    assert.match(empty.failures.join('\n'), /no steps found/);
+  }
+  fs.writeFileSync(h.planFile, whole);
   const overlap = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
   assert.equal(overlap.ok, false);
   assert.match(overlap.failures.join('\n'), /both own/);
