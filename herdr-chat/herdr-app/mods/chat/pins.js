@@ -295,10 +295,10 @@ export class PinCard {
 
   // A press on a box: its own message with the line, the poster it was seen in and the wanted state, so the
   // host can tell it from typing (pin_check). One at a time: the next press on a box starts from where the last
-  // one left the line, so it isn't refused for the person's own change.
-  press(cx, { line, key }, drawn) {
-    const rev = this.pins.rev;
-    const prev = this.pending(key);
+  // one left the line, so it isn't refused for the person's own change. `drawn` and `rev`: the box and the poster as they
+  // were on the screen. A newer poster can be in and not drawn yet, and the line's number is about the drawn one.
+  press(cx, { line, key }, drawn, rev) {
+    const prev = this.presses.get(key); // as drawn: the draw has dropped what its poster already shows (pending)
     const press = { done: !(prev?.done ?? drawn), at: null, shown: null };
     const before = this.last;
     this.presses.set(key, press);
@@ -478,9 +478,9 @@ export class PinCard {
 
   // A checkbox: 13 px drawn, 24 px to press, on the text's first line.
   box(t, l) {
-    const done = this.pending(l.key)?.done ?? l.done;
+    const done = this.pending(l.key)?.done ?? l.done, { rev } = this.pins;
     return div().id(`pins-box-${l.line}`).w(24).h(24).ml(-6).my(-2.5).flex_none().flex().items_center().justify_center()
-      .rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.press(cx, l, done))
+      .rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.press(cx, l, done, rev))
       .child(div().w(13).h(13).rounded(4).border_1().border_color(done ? t.accent : t.dim).flex().items_center().justify_center()
         .when(done, (e) => e.bg(t.accent).child(icon("check", 10).text_color(t.background))));
   }

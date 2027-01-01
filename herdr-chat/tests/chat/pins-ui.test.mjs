@@ -561,3 +561,42 @@ test("pins ui: a chat's kept text takes its own card's marking, not that of the 
   assert.deepEqual([held.card.chatMarks.size, free.card.chatMarks.size], [0, 1], "what is marked in it is told to its own card");
   holdChatText(false);
 });
+
+// A new poster can be in the state and not on the screen yet. The press is then about what was drawn.
+/** A card on the real store: `beta` is its box as drawn, then `next` comes from the agent and is not drawn. */
+function undrawn(next) {
+  const board = new PinBoard(join(mkdtempSync(join(tmpdir(), "pins-drawn-")), "p.json"));
+  board.write("you", "- [ ] alpha\n- [ ] beta\n- [ ] gamma", 0);
+  const o = view(board.view());
+  o.v.req = async (op, a) => { o.reqs.push([op, a]); return op === "pin_check" ? { line: board.check(a.line, a.rev, a.done), ...board.view() } : board.view(); };
+  o.card.toggle(cx(), { key: true });
+  const beta = byId(draw(o.card)[0], "pins-box-1");
+  board.typingAt = -Infinity;
+  if (next) { board.write("agent", next, board.view().rev); o.v.store.state.pins = board.view(); }
+  return { ...o, board, press: async () => { beta.on.on_click({}, cx()); await settle(); }, flashes: () => o.reqs.filter(([op]) => op === "flash").map(([, m]) => m) };
+}
+
+test("a press on a box while the agent's new poster is in and not drawn: the box that was pressed is checked", async () => {
+  const o = undrawn("- [ ] new\n- [ ] alpha\n- [ ] beta\n- [ ] gamma");
+  await o.press();
+  assert.equal(o.board.view().poster, "- [ ] new\n- [ ] alpha\n- [x] beta\n- [ ] gamma");
+  assert.deepEqual(o.flashes(), []);
+});
+
+test("a press on a line the agent just rewrote, not drawn yet, checks nothing and says so", async () => {
+  const o = undrawn("- [ ] alpha\n- [ ] not beta\n- [ ] gamma");
+  await o.press();
+  assert.equal(o.board.view().poster, "- [ ] alpha\n- [ ] not beta\n- [ ] gamma");
+  assert.deepEqual(o.flashes(), ["Not checked: that line changed. Here it is now."]);
+});
+
+test("a second press on your own box before the new poster is drawn takes the check back", async () => {
+  const o = undrawn();
+  await o.press();
+  assert.match(o.board.view().poster, /\[x\] beta/);
+  const again = byId(draw(o.card)[0], "pins-box-1"); // drawn with the press, before the host's poster is in
+  o.v.store.state.pins = o.board.view();
+  again.on.on_click({}, cx()); await settle();
+  assert.match(o.board.view().poster, /\[ \] beta/);
+  assert.deepEqual(o.flashes(), []);
+});
