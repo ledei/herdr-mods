@@ -315,6 +315,9 @@ function dropDrag() {
   drag = null; view.classList.remove('panning');
 }
 view.addEventListener('pointercancel', dropDrag);
+// A release can be lost: then the drag ends as a press ends in watchShell.
+addEventListener('pointermove', (e) => { if (drag && !e.buttons) dropDrag(); }, true);
+addEventListener('blur', (e) => { if (e.target === window) dropDrag(); });
 document.addEventListener('contextmenu', (e) => e.preventDefault()); // no WebKit Back/Reload menu in the canvas
 
 // ---------- toolbar, drawers, pages, zoom, keys ----------
@@ -616,7 +619,12 @@ addEventListener('keydown', (e) => {
 const steppedIn = watchPerson({
   playing: () => tool === 'none',
   stepIn: async () => { if (boards) await api.json('POST', '/__atelier/stepin', { canvas: canvas.id }); },
-  hand: (kind, frame) => { if (kind === 'press') turns.press(frame); else if (kind === 'release') turns.release(frame); else turns.used(); press(frame, kind); },
+  hand: (kind, frame) => {
+    if (kind === 'press') turns.press(frame); else if (kind === 'release') turns.release(frame); else turns.used();
+    press(frame, kind);
+    // The played board has the mouse, so a drag that is still set has lost its release, and so has the shell's press.
+    if (drag && frame && kind !== 'use') { dropDrag(); turns.shell('release'); press('shell', 'release'); }
+  },
 });
 watchShell((kind) => { turns?.shell(kind); press('shell', kind); });
 const pagePicker = createPagePicker({
