@@ -75,6 +75,7 @@ export class QuestionsForm {
   }
 
   release() {
+    this.released = true; // its fields can't be read any more
     for (const f of [...this.others.values(), ...this.pinned.values()]) f.release();
   }
 
@@ -268,6 +269,11 @@ export class QuestionsForm {
 
   isOther(q, i) {
     return this.others.has(q.id) && i === this.optionCount(q);
+  }
+
+  // Something stands in the field that has the keyboard.
+  typed() {
+    return Boolean(this.others.get(this.otherFocus)?.value().trim());
   }
 
   otherText(q) {

@@ -68,6 +68,7 @@ export class DialogCard {
     this.form = null;
     this.kept = null; // the pin's form, when the dialog is a question the pin keeps
     this.textDialog = false;
+    this.answered = null; // the id of the dialog the person answered last (main.js)
     this.cursor = 0;
     this.gateScope = 0;
     this.scroll = null; // the list's ScrollHandle (select options, questions), when Herdr has one
@@ -100,6 +101,9 @@ export class DialogCard {
   sync(dialog, kept = null, { pin = false, draft = false } = {}) {
     if ((dialog?.id ?? null) === this.id && kept === this.kept) return false;
     const hadKeyboard = this.textDialog || this.form?.otherFocus != null;
+    // It goes (it timed out, say) while the person types its answer: the next one doesn't get the rest of it.
+    const cut = hadKeyboard && this.id !== this.answered && this.id !== dialog?.id
+      && (Boolean(this.kept?.released) || Boolean(this.textDialog ? this.value().trim() : this.form.typed()));
     if (!this.kept) {
       this.field?.release?.();
       this.form?.release();
@@ -130,7 +134,7 @@ export class DialogCard {
       this.field?.on?.("change", (_e, cx) => this.onChange?.(cx));
     }
     this.textDialog = dialog?.method === "input" || dialog?.method === "editor";
-    if (this.textDialog) { if (!pin && !draft) this.field.focus(); }
+    if (this.textDialog && !cut) { if (!pin && !draft) this.field.focus(); }
     else if (hadKeyboard && !pin) this.focusComposer();
     return true;
   }
