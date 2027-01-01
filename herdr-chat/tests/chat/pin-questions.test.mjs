@@ -791,6 +791,15 @@ test("pin questions: an answer cut off is remembered until the person answers or
     const next = (v) => { v.set([open1(port), host], { dialog: dlg(host) }); return v.dialog.field.focused; };
     assert.equal(next(cut()), false, `${what}: the next one waits for a click`);
 
+    // Another tab and back is no click. Words in the new field mean that it was clicked.
+    const away = cut();
+    next(away);
+    away.focusInput();
+    assert.deepEqual([away.dialog.field.focused, away.composer.ta.focused], [false, true], `${what}: back on the tab it still waits`);
+    away.dialog.field.type("bo");
+    away.focusInput();
+    assert.equal(away.dialog.field.focused, true, `${what}: back on the tab, its own words go on`);
+
     const sent = cut();
     sent.composer.set("never mind");
     sent.send(mkcx());

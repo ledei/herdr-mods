@@ -586,7 +586,8 @@ export default class HerdrChat extends View {
     const d = this.store.state.dialog;
     if (this.picker) this.picker.focus();
     // The pin's words for this very question don't count: the card's field says them too.
-    else if (!this.hasDraft() && !this.pinCard?.typing(d?.id) && d && this.dialog.field && ["input", "editor"].includes(d.method)) this.dialog.field.focus();
+    // After a cut-off answer a question waits for a click; its own words say that it had one.
+    else if ((!this.dialog.cutOff || this.dialog.half) && !this.hasDraft() && !this.pinCard?.typing(d?.id) && d && this.dialog.field && ["input", "editor"].includes(d.method)) this.dialog.field.focus();
     else this.composer.focus();
   }
 
