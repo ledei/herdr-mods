@@ -1196,7 +1196,8 @@ export default class HerdrChat extends View {
   syncDialog() {
     this.pinCard.questions.sync();
     const q = this.keptQuestion();
-    return this.dialog.sync(this.store.state.dialog, q ? this.pinCard.questions.form(q) : null);
+    const typing = this.pinCard.typing || Boolean(this.composer?.focused && this.composer.value.trim());
+    return this.dialog.sync(this.store.state.dialog, q ? this.pinCard.questions.form(q) : null, typing);
   }
 
   // The dialog as a question the pin keeps, or null: a permission card, an older host, a pins file that can't be

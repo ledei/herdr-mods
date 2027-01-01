@@ -681,6 +681,43 @@ test("pin questions: Pi's cards share their words with the pin and answer throug
   assert.deepEqual(sent(yes), [{ question: "y", confirmed: false }]);
 });
 
+test("pin questions: a text question takes the keyboard, but not from where the person types", () => {
+  const ask = (id, kind = "input") => q(id, { kind, questions: undefined, title: `${id}?` });
+  const comes = (v, rec, kept) => v.set([...kept, rec], { dialog: dlg(rec) });
+  const fresh = (o) => {
+    const v = chat([left("a")], { pins: { poster: "# Goal" }, ...o });
+    v.toComposer = 0;
+    v.dialog.focusComposer = () => v.toComposer++;
+    return v;
+  };
+  for (const kind of ["input", "editor"]) {
+    const idle = fresh();
+    comes(idle, ask("port", kind), [left("a")]);
+    assert.equal(idle.dialog.field.focused, true, `${kind}: nobody types`);
+    idle.set([left("a")], { dialog: null });
+    assert.equal(idle.toComposer, 1, "and gives it back");
+
+    for (const [where, start] of [
+      ["an answer in the pin", (v) => { open(v); field(v, "a").focus(); }],
+      ["the poster's editor", (v) => { open(v); v.pinCard.tab = "poster"; v.pinCard.edit(mkcx()); }],
+      ["a message", (v) => { v.composer.set("half a mess"); v.composer.focus(); }],
+    ]) {
+      const v = fresh();
+      start(v);
+      comes(v, ask("port", kind), [left("a")]);
+      assert.equal(v.dialog.field.focused, false, `${kind}: ${where}`);
+      v.set([left("a")], { dialog: null });
+      assert.equal(v.toComposer, 0, `${kind} gone: ${where}`);
+    }
+    const shut = fresh();
+    open(shut);
+    field(shut, "a").focus();
+    shut.pinCard.close(mkcx());
+    comes(shut, ask("port", kind), [left("a")]);
+    assert.equal(shut.dialog.field.focused, true, "the pin is closed: nobody types there");
+  }
+});
+
 test("pin questions: the cross and Esc close the card there only, and never say no", async () => {
   const input = () => q("in", { kind: "input", questions: undefined });
   for (const [how, rec, close] of [

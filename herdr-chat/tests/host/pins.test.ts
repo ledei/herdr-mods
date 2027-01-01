@@ -2,7 +2,7 @@
 // person and the agent both write it; the agent's edits wait while the person types.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { merge3, PinBoard, posterTail, stripPosterTail } from "../../host/pins.ts";
@@ -44,6 +44,22 @@ test("two writers never lose a line: the agent's edit waits while you type, then
   b.drain();
   assert.equal(b.view().poster, lines("## Next", "- [x] one", "- [ ] two"));
   assert.equal(b.view().waiting, 0);
+});
+
+test("the same text again after a save that failed is written to the file", { skip: process.getuid?.() === 0 }, () => {
+  const at = join(dir(), "pins");
+  const file = join(at, "c-test.json");
+  const b = new PinBoard(file, () => 1000);
+  b.write("you", "one", 0);
+  const base = b.view().rev;
+  chmodSync(at, 0o500);
+  try {
+    assert.throws(() => b.write("you", "one\ntwo", base), /EACCES/);
+  } finally {
+    chmodSync(at, 0o700);
+  }
+  b.write("you", "one\ntwo", base);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).poster, "one\ntwo");
 });
 
 test("a stale buffer from you keeps the agent's lines", () => {
