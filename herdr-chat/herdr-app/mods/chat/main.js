@@ -1280,6 +1280,7 @@ export default class HerdrChat extends View {
   send(cx, mode = "auto") {
     // A pasted image still being saved has no file to send yet: the message waits for it, as typed.
     if (this.composer.chips.some((c) => !c.path)) return this.flash("Attaching the pasted image…", cx);
+    this.dialog?.settle();
     const editing = this.editingQueued;
     if (mode === "auto" && editing?.lane === "followUp") mode = "followUp";
     this.editingQueued = null;
@@ -2280,6 +2281,8 @@ export default class HerdrChat extends View {
       if (a === "herdrchat_escape" && this.pinCard.open) { this.pinCard.close(cx); this.debug.mark(); } // the pin only
       return;
     }
+    // The end of a cut-off answer: its Return must not allow what came in its place. The next key is meant.
+    if (dlg && !pk && !m && this.dialog.cutOff && !this.composer.value.trim() && /^herdrchat_(enter|space|digit_[1-9])$/.test(a)) return this.dialog.settle();
     // A permission or questions card, the composer empty: 1–9, ↑↓, Space, Enter, Esc answer it.
     if (!pk && !m && dlg && this.composer.askCard && !this.composer.value.trim() && this.askAction(a, dlg, cx)) {
       this.debug.mark();
@@ -2380,7 +2383,7 @@ export default class HerdrChat extends View {
   answer(kind, value, cx, drawn = null) {
     const d = this.store.state.dialog;
     if (!d || (drawn != null && d.id !== drawn)) return;
-    this.dialog.answered = d.id;
+    this.dialog.settle(d.id);
     const kept = this.keptQuestion(d);
     if (kept) return this.answerKept(kept, kind, value, cx);
     let args;

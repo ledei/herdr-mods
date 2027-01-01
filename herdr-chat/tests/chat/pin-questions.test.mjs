@@ -774,6 +774,58 @@ test("pin questions: a question that goes while its answer is being typed gives 
   }
 });
 
+test("pin questions: an answer cut off is remembered until the person answers or sends something", async () => {
+  const ask = (id, o = {}) => q(id, { kind: "input", questions: undefined, title: `${id}?`, ...o });
+  const open1 = (r) => ({ ...r, state: "open" });
+  const ways = [["a text question", ask("port"), (v) => v.dialog.field.type("half")],
+    ["own words on a questions card", q("port"), (v) => { chatField(v).focus(); chatField(v).type("half"); chatField(v).blur(); }]];
+  for (const [what, port, write] of ways) {
+    const cut = () => {
+      const v = chat([port], { dialog: dlg(port) });
+      v.composer.ta.blur();
+      write(v);
+      v.set([open1(port)], { dialog: null }); // it timed out: the host says so at once, the next one comes later
+      return v;
+    };
+    const host = ask("host");
+    const next = (v) => { v.set([open1(port), host], { dialog: dlg(host) }); return v.dialog.field.focused; };
+    assert.equal(next(cut()), false, `${what}: the next one waits for a click`);
+
+    const sent = cut();
+    sent.composer.set("never mind");
+    sent.send(mkcx());
+    sent.composer.set("");
+    assert.equal(next(sent), true, `${what}: a message was sent`);
+
+    const answered = cut();
+    next(answered);
+    answered.dialog.field.type("box");
+    answered.answer("submit", null, mkcx());
+    const third = ask("third");
+    answered.set([open1(port), third], { dialog: dlg(third) });
+    assert.equal(answered.dialog.field.focused, true, `${what}: the next one was answered`);
+
+    // Return at the end of the cut-off answer allows nothing.
+    const allow = cut();
+    allow.set([open1(port)], { dialog: gate("p") });
+    allow.composer.askCard = "permission";
+    await act(allow, "herdrchat_enter");
+    assert.equal(ops(allow, "dialog_answer").length, 0, `${what}: the first Return is swallowed`);
+    await act(allow, "herdrchat_enter");
+    assert.equal(ops(allow, "dialog_answer").length, 1, `${what}: the second one is meant`);
+  }
+  // Answered in the pin, the card's words are no cut-off answer.
+  const port = ask("port");
+  const pinned = chat([port], { dialog: dlg(port) });
+  open(pinned);
+  await type(pinned, "port", "8080", "v");
+  await press(pinned, "pins-send");
+  pinned.pinCard.close(mkcx());
+  const host = ask("host");
+  pinned.set([{ ...port, state: "answered" }, host], { dialog: dlg(host) });
+  assert.equal(pinned.dialog.field.focused, true, "answered in the pin");
+});
+
 test("pin questions: words typed in the card are the card's, with the pin open on Questions too", () => {
   const ask = (id) => q(id, { kind: "input", questions: undefined, title: `${id}?` });
   const start = () => {

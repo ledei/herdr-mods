@@ -389,7 +389,7 @@ function makeView(provider = "claude") {
   v.pinCard = new PinCard(v);
   v.debug = { mark() {}, trace() { return null; } };
   v.timeline = { toBottom() {}, trace() {}, view: () => makeElement(), rowsAt: () => 0, top: 0, viewH: 400, sticky: true, shown: 0 };
-  v.dialog = { sync() {}, view: () => makeElement(), reveal() {} };
+  v.dialog = { settle() {}, sync() {}, view: () => makeElement(), reveal() {} };
   v.updater = { bar: () => null, dump: () => ({}), cfg: { showCost: true, showLimits: true } };
   v.expanded = new Set();
   v.localBtwCards = [];

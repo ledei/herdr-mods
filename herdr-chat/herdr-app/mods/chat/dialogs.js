@@ -68,7 +68,9 @@ export class DialogCard {
     this.form = null;
     this.kept = null; // the pin's form, when the dialog is a question the pin keeps
     this.textDialog = false;
-    this.answered = null; // the id of the dialog the person answered last (main.js)
+    this.prefill = ""; // what stood in the field before the person wrote
+    this.answered = null; // the id of the dialog the person answered last
+    this.cutOff = false; // a dialog went while its answer was half-written, and nothing was answered or sent since
     this.cursor = 0;
     this.gateScope = 0;
     this.scroll = null; // the list's ScrollHandle (select options, questions), when Herdr has one
@@ -93,18 +95,28 @@ export class DialogCard {
     else this.scroll.scroll_to_item(this.sel);
   }
 
+  // The person answered dialog `id`, or sent a message (no id): what they type next is no rest of a cut-off answer.
+  settle(id = null) {
+    if (id !== null) this.answered = id;
+    this.cutOff = false;
+  }
+
+  // The person wrote something in the card's fields.
+  get half() {
+    const form = this.kept ?? this.form;
+    return form ? form.typed() : Boolean(this.field && this.value().trim() && this.value() !== this.prefill);
+  }
+
   // Called with the current dialog whenever state changes (task/event context).
   // `kept`: that question's form in the pin (questions.js). The card draws it and never releases it, so its
   // words stay when the card goes, and it is the pin's when the card comes back.
-  // `pin`, `draft`: half-written words are in the pin, or in the composer. Then the question doesn't take the keyboard:
-  // what the person types next, and Return, would answer one they have not read.
+  // A question takes the keyboard only when nothing is half-written: not in the pin (`pin`), not in the composer
+  // (`draft`), and no answer was cut off. Else what the person types next, and Return, would answer one they have not read.
   sync(dialog, kept = null, { pin = false, draft = false } = {}) {
     if ((dialog?.id ?? null) === this.id && kept === this.kept) return false;
     const hadKeyboard = this.textDialog || this.form?.otherFocus != null;
     const inCard = this.kept?.otherFocus != null; // a pin's form says when its card field has it
-    // It goes (it timed out, say) while the person types its answer: the next one doesn't get the rest of it.
-    const cut = hadKeyboard && this.id !== this.answered && this.id !== dialog?.id
-      && (Boolean(this.kept?.released) || Boolean(this.textDialog ? this.value().trim() : this.form.typed()));
+    if (this.id !== (dialog?.id ?? null) && this.id !== this.answered && this.half) this.cutOff = true; // it timed out, say
     if (!this.kept) {
       this.field?.release?.();
       this.form?.release();
@@ -134,8 +146,9 @@ export class DialogCard {
       }
       this.field?.on?.("change", (_e, cx) => this.onChange?.(cx));
     }
+    this.prefill = dialog?.prefill ?? "";
     this.textDialog = dialog?.method === "input" || dialog?.method === "editor";
-    if (this.textDialog && !cut && !pin && !draft) this.field.focus();
+    if (this.textDialog && !this.cutOff && !pin && !draft) this.field.focus();
     else if (hadKeyboard && (!pin || inCard)) this.focusComposer(); // the card's field is gone
     return true;
   }
