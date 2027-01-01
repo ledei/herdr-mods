@@ -2281,8 +2281,13 @@ export default class HerdrChat extends View {
       if (a === "herdrchat_escape" && this.pinCard.open) { this.pinCard.close(cx); this.debug.mark(); } // the pin only
       return;
     }
-    // The end of a cut-off answer: its Return must not allow what came in its place. The next key is meant.
-    if (dlg && !pk && !m && this.dialog.cutOff && !this.composer.value.trim() && /^herdrchat_(enter|space|digit_[1-9])$/.test(a)) return this.dialog.settle();
+    // The rest of a cut-off answer must not answer the card that came in its place: a digit or a space is text for the
+    // message box, and a Return with that empty does nothing. The next Return is meant.
+    if (dlg && !pk && !m && this.dialog.cutOff) {
+      const text = a === "herdrchat_space" ? " " : /^herdrchat_digit_(\d)$/.exec(a)?.[1];
+      if (text) return this.composer.ta.replace(text);
+      if (a === "herdrchat_enter" && !this.composer.value.trim()) return this.dialog.settle();
+    }
     // A permission or questions card, the composer empty: 1–9, ↑↓, Space, Enter, Esc answer it.
     if (!pk && !m && dlg && this.composer.askCard && !this.composer.value.trim() && this.askAction(a, dlg, cx)) {
       this.debug.mark();

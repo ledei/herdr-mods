@@ -813,6 +813,13 @@ test("pin questions: an answer cut off is remembered until the person answers or
     assert.equal(ops(allow, "dialog_answer").length, 0, `${what}: the first Return is swallowed`);
     await act(allow, "herdrchat_enter");
     assert.equal(ops(allow, "dialog_answer").length, 1, `${what}: the second one is meant`);
+
+    // So do its digits and spaces: they go on in the message box, and its Return sends them there.
+    const digits = cut();
+    digits.set([open1(port)], { dialog: gate("p") });
+    digits.composer.askCard = "permission";
+    for (const key of ["digit_1", "space", "digit_2"]) await act(digits, `herdrchat_${key}`);
+    assert.deepEqual([ops(digits, "dialog_answer").length, digits.composer.value], [0, "1 2"], `${what}: digits allow nothing and are not lost`);
   }
   // Answered in the pin, the card's words are no cut-off answer.
   const port = ask("port");
