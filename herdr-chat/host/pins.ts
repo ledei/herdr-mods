@@ -356,6 +356,8 @@ export class PinBoard {
   private log: (msg: string) => void;
   /** Why the file, which is there, can't be read now. While it is set nothing is written: what the file has is not in memory. */
   private unread: string | null = null;
+  /** The last save failed: what is here is not in the file. */
+  private unsaved = false;
   /** What the person has to hear of the file, until it is taken (`takeTrouble`). */
   private trouble: string | null = null;
 
@@ -511,7 +513,7 @@ export class PinBoard {
         this.commit(merged, "you");
         this.s.edited = { by: "you", at: this.now(), lines: 0 };
         this.save();
-      }
+      } else if (this.unsaved) this.save();
       return { rev: this.s.rev, waiting: false };
     }
     if (this.typing()) {
@@ -800,6 +802,8 @@ export class PinBoard {
 
   private save(): void {
     if (this.unread !== null) throw new Error(`the Pinned card can't be read right now: ${this.unread}`);
+    this.unsaved = true;
     atomicWrite(this.file, JSON.stringify(this.s) + "\n");
+    this.unsaved = false;
   }
 }

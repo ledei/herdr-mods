@@ -71,6 +71,7 @@ export class PinCard {
     this.ta = null; // the poster's editor while editing
     this.base = 0; // the rev the editor's text started from
     this.sent = null; // the last text sent
+    this.final = null; // the text Done closed the editor with
     this.saving = false;
     this.dirty = false;
     this.h = 0; // the timeline's size (layout px)
@@ -85,6 +86,11 @@ export class PinCard {
   // The open questions.
   count() {
     return this.questions.count();
+  }
+
+  // The person writes in the card: the poster, or an answer.
+  get typing() {
+    return this.open && (this.ta !== null || (this.tab === "questions" && this.questions.typing));
   }
 
   // ⌘⌥P and a click on the tab. A key opens at once (no motion on a keyboard action).
@@ -208,10 +214,15 @@ export class PinCard {
 
   edit(cx) {
     if (this.ta) return;
-    this.ta = TextareaState.new({ value: this.pins.poster, placeholder: "## Goal\n…\n## Next\n- [ ] …" });
+    // What Done closed with is not in the poster here yet (on its way, or its save failed): go on from that.
+    const left = this.final !== null && (this.final !== this.sent || (this.saving && this.pins.rev < this.base));
+    this.ta = TextareaState.new({ value: left ? this.final : this.pins.poster, placeholder: "## Goal\n…\n## Next\n- [ ] …" });
     this.ta.set_auto_grow(6, 16);
-    this.base = this.pins.rev;
-    this.sent = this.pins.poster;
+    if (!left) {
+      this.base = this.pins.rev;
+      this.sent = this.pins.poster;
+    }
+    this.final = null;
     this.ta.on("change", (_e, cx) => {
       if (this.syncing) return; // the host's merged text, set below: not the person's edit
       this.v.markTyping?.();
@@ -224,7 +235,7 @@ export class PinCard {
 
   // Saves as you type: one request in flight, the newest text after it.
   save(cx) {
-    if (this.saving || !this.ta) return;
+    if (this.saving) return;
     this.saving = true;
     cx.spawn(async (cx) => {
       try {
@@ -235,12 +246,13 @@ export class PinCard {
           const r = await this.v.req("pin_poster", { text, rev: this.base }, cx);
           this.base = r.rev;
           this.sent = text;
+          if (!this.ta && !this.dirty) this.final = this.sent = r.poster;
           // The host merged a line in (the agent's, after you paused): show it, unless you typed since.
           if (this.ta && r.poster !== text && !this.dirty && this.ta.value() === text) this.setEditor(r.poster);
           await cx.sleep(SAVE_MS);
         }
       } catch (e) {
-        this.v.flash(`Pinned: ${e?.message ?? e}`, cx);
+        this.v.flash(`Pinned: ${e?.message ?? e}${this.ta ? "" : ". Edit has the words that are not saved"}`, cx);
       } finally {
         this.saving = false;
         cx.notify();

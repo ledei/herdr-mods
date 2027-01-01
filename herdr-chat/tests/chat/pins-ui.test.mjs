@@ -126,6 +126,58 @@ test("pins ui: open, the poster with the agent's lines marked, its edit in the f
   for (const s of ["Goal", "Approval gate", "Stage and gate", "Approval banner", "Claude Code edited 2 lines · 1 min ago", "Undo", "Poster", "Messages"]) assert.ok(text.includes(s), s);
 });
 
+test("pins ui: Done after a save that failed sends the words again; while it still fails, Edit brings them back", async () => {
+  const { v, card, reqs } = view(state({ poster: "a", rev: 3 }));
+  const req = v.req;
+  const cant = async () => { throw new Error("no room"); };
+  v.req = cant;
+  card.toggle(cx());
+  card.edit(cx());
+  card.ta.type("a\nmine", cx());
+  await settle();
+  card.done(cx());
+  await settle();
+  card.edit(cx());
+  assert.equal(card.ta.value(), "a\nmine", "not the older poster");
+  v.req = req;
+  card.done(cx());
+  await settle();
+  assert.deepEqual(reqs.filter(([op]) => op === "pin_poster").map(([, a]) => a), [{ text: "a\nmine", rev: 3 }]);
+});
+
+test("pins ui: a second press on Done, which lands on Edit, goes on from the words not saved yet", async () => {
+  const { v, card, reqs } = view(state({ poster: "a", rev: 3 }));
+  let rev = 3;
+  v.req = async (op, args) => { reqs.push([op, args]); await new Promise((r) => setTimeout(r, 15)); return { poster: args.text, rev: ++rev }; };
+  card.toggle(cx());
+  card.edit(cx());
+  card.ta.type("ab", cx());
+  await new Promise((r) => setTimeout(r, 5));
+  card.ta.type("abc", cx()); // waits for the save on its way
+  card.done(cx());
+  card.edit(cx());
+  assert.equal(card.ta.value(), "abc");
+  await settle();
+  await settle();
+  card.done(cx());
+  await settle();
+  assert.equal(reqs.filter(([op]) => op === "pin_poster").at(-1)[1].text, "abc");
+  // Just saved, and the host's new poster not here yet: still the words.
+  card.edit(cx());
+  card.ta.type("abcd", { ...cx(), spawn(fn) { return Promise.resolve().then(() => fn(this)); }, sleep: () => new Promise((r) => setTimeout(r, 60)) });
+  await new Promise((r) => setTimeout(r, 30));
+  card.done(cx());
+  card.edit(cx());
+  assert.equal(card.ta.value(), "abcd");
+  card.done(cx());
+  await new Promise((r) => setTimeout(r, 80));
+  // A poster that began again (its file was broken) is what Edit opens, not the old words.
+  v.store.state.pins = state({ poster: "new", rev: 1 });
+  card.edit(cx());
+  assert.equal(card.ta.value(), "new");
+  card.done(cx());
+});
+
 test("pins ui: editing saves as you type from the rev it started at, and Done sends the last keystrokes", async () => {
   const { card, reqs } = view(state({ poster: "a", rev: 4 }));
   card.toggle(cx(), { key: true });

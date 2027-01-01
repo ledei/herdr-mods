@@ -26,6 +26,7 @@ export class QuestionsForm {
     this.written = new Set(); // question ids whose text the person wrote
     this.kept = pin; // its card only closes in the chat (Esc)
     this.otherFocus = null; // the question id whose Other field has the keyboard
+    this.pinFocus = null; // the one whose field in the pin has it
     questions.forEach((q, qi) => {
       this.picked.set(q.id, new Set());
       if (!q.allowOther) return;
@@ -40,7 +41,11 @@ export class QuestionsForm {
         this.onChange?.(cx);
       });
       this.others.set(q.id, f);
-      if (pin) this.pinned.set(q.id, this.field(q));
+      if (!pin) return;
+      const own = this.field(q);
+      own.on("focus", () => { this.pinFocus = q.id; });
+      own.on("blur", () => { if (this.pinFocus === q.id) this.pinFocus = null; });
+      this.pinned.set(q.id, own);
     });
     this.cur = { q: 0, i: questions.length ? this.startRow(questions[0]) : 0 };
   }
@@ -417,6 +422,11 @@ export class PinQuestions {
 
   count() {
     return questionCount(this.v.store.state.pins, this.reopened);
+  }
+
+  // A field here has the keyboard.
+  get typing() {
+    return [...this.forms.values()].some((f) => f.pinFocus != null);
   }
 
   // When the state changes (never while drawing: a field can't be made there).
