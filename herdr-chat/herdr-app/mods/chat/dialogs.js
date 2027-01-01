@@ -95,9 +95,9 @@ export class DialogCard {
   // Called with the current dialog whenever state changes (task/event context).
   // `kept`: that question's form in the pin (questions.js). The card draws it and never releases it, so its
   // words stay when the card goes, and it is the pin's when the card comes back.
-  // `typing`: the person is writing somewhere else, and the keyboard stays there: what they type next, and Return,
-  // would answer a question they have not read.
-  sync(dialog, kept = null, typing = false) {
+  // `pin`, `draft`: half-written words are in the pin, or in the composer. Then the question doesn't take the keyboard:
+  // what the person types next, and Return, would answer one they have not read.
+  sync(dialog, kept = null, { pin = false, draft = false } = {}) {
     if ((dialog?.id ?? null) === this.id && kept === this.kept) return false;
     const hadKeyboard = this.textDialog || this.form?.otherFocus != null;
     if (!this.kept) {
@@ -130,9 +130,8 @@ export class DialogCard {
       this.field?.on?.("change", (_e, cx) => this.onChange?.(cx));
     }
     this.textDialog = dialog?.method === "input" || dialog?.method === "editor";
-    if (typing) return true;
-    if (this.textDialog) this.field.focus();
-    else if (hadKeyboard) this.focusComposer();
+    if (this.textDialog) { if (!pin && !draft) this.field.focus(); }
+    else if (hadKeyboard && !pin) this.focusComposer();
     return true;
   }
 

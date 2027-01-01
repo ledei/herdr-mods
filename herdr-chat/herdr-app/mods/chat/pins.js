@@ -252,7 +252,7 @@ export class PinCard {
           await cx.sleep(SAVE_MS);
         }
       } catch (e) {
-        this.v.flash(`Pinned: ${e?.message ?? e}${this.ta ? "" : ". Edit has the words that are not saved"}`, cx);
+        this.v.flash(`${this.ta ? "Pinned" : "Not saved. Press Edit for your words"}: ${e?.message ?? e}`, cx);
       } finally {
         this.saving = false;
         cx.notify();

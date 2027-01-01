@@ -707,8 +707,26 @@ test("pin questions: a text question takes the keyboard, but not from where the 
       comes(v, ask("port", kind), [left("a")]);
       assert.equal(v.dialog.field.focused, false, `${kind}: ${where}`);
       v.set([left("a")], { dialog: null });
-      assert.equal(v.toComposer, 0, `${kind} gone: ${where}`);
+      assert.equal(v.toComposer, where === "a message" ? 1 : 0, `${kind} gone: ${where}`);
     }
+    // The window went to the back in the middle of a sentence: every field is blurred, and the words wait there.
+    for (const [where, start] of [
+      ["an answer in the pin", (v) => { open(v); const f = field(v, "a"); f.focus(); f.type("half an ans"); f.blur(); }],
+      ["a message", (v) => { v.composer.ta.focus(); v.composer.set("half a mess"); v.composer.ta.blur(); }],
+    ]) {
+      const v = fresh();
+      start(v);
+      comes(v, ask("port", kind), [left("a")]);
+      assert.equal(v.dialog.field.focused, false, `${kind}, away from the window: ${where}`);
+      v.focusInput();
+      assert.equal(v.dialog.field.focused, false, `${kind}, back on the tab: ${where}`);
+    }
+    // Back on this tab, the keyboard goes to the half-written message too.
+    const back = fresh();
+    back.composer.set("half a mess");
+    comes(back, ask("port", kind), [left("a")]);
+    back.focusInput();
+    assert.deepEqual([back.dialog.field.focused, back.composer.ta.focused], [false, true], `${kind}: back on the tab`);
     const shut = fresh();
     open(shut);
     field(shut, "a").focus();

@@ -584,7 +584,7 @@ export default class HerdrChat extends View {
     const me = this.myPane();
     if (me && focused()?.tab !== me.tab) return; // never take the keyboard from another tab
     if (this.picker) this.picker.focus();
-    else if (this.store.state.dialog && this.dialog.field && ["input", "editor"].includes(this.store.state.dialog.method)) this.dialog.field.focus();
+    else if (!this.hasDraft() && !this.pinCard?.typing && this.store.state.dialog && this.dialog.field && ["input", "editor"].includes(this.store.state.dialog.method)) this.dialog.field.focus();
     else this.composer.focus();
   }
 
@@ -1196,8 +1196,13 @@ export default class HerdrChat extends View {
   syncDialog() {
     this.pinCard.questions.sync();
     const q = this.keptQuestion();
-    const typing = this.pinCard.typing || Boolean(this.composer?.focused && this.composer.value.trim());
-    return this.dialog.sync(this.store.state.dialog, q ? this.pinCard.questions.form(q) : null, typing);
+    return this.dialog.sync(this.store.state.dialog, q ? this.pinCard.questions.form(q) : null,
+      { pin: this.pinCard.typing, draft: this.hasDraft() });
+  }
+
+  // A half-written message. Not whether the composer has the keyboard: a window in the background has none.
+  hasDraft() {
+    return Boolean(this.composer?.value.trim());
   }
 
   // The dialog as a question the pin keeps, or null: a permission card, an older host, a pins file that can't be
