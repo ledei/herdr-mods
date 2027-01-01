@@ -19,6 +19,7 @@ Installs the `sessions-sidebar` mod into `<home>/mods/sessions-sidebar`, install
 
 - **+ New** opens a new session in your default folder (`~/Documents` by default). The tucked **Spaces** button beside it opens a popover for switching your default folder or existing Herdr spaces.
 - **Search + Filter** searches live tabs and closed history simultaneously across titles, folders, providers, and swarm helper names. The trailing filter popover switches between **Active** (default: live tabs + pinned sessions + a quiet `Closed sessions N >` reveal row at the bottom), **All**, and **Closed**, plus a **Show subsessions** toggle (off by default to hide subagents, swarm workers, headless evals, and `/btw` side chats).
+- **Names**: a Claude chat has the same name as in the Claude app: yours, else the one Claude gave it, else the first message. A name you give the row or its tab goes first.
 - **Needs you** and **Working** stay pinned to the top for live agents. Agents running sub-agents show an expandable tree with live status marks; any blocked helper forces its parent tree open.
 - **Pinned** keeps pinned sessions and user-created collapsible folders visible even after tabs are closed.
 - **Today / Yesterday / Date buckets** show live idle tabs and chronological closed history with swarm branch counts.

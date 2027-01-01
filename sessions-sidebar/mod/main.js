@@ -1681,15 +1681,15 @@ export default class SessionsSidebar extends View {
 
     setAgentOrder(normalized.orderedAddresses);
 
-    if (narrow) {
-      return this.renderRail(c, normalized.liveSessions);
-    }
-
     const merged = mergeLiveAndClosed({
       liveSessions: normalized.liveSessions,
       diskSessions: this.diskSessions,
       state: this.storeState,
     });
+
+    if (narrow) {
+      return this.renderRail(c, merged.live);
+    }
 
     const view = buildSidebarSections({
       liveSessions: merged.live,

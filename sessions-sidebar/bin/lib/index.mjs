@@ -13,9 +13,11 @@ try {
 const HEAD_BYTES = 32 * 1024;
 const MAX_HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 8 * 1024;
+// Claude writes a chat's name again and again, but a long turn can follow it: seen up to 34 KB from the end.
+const CLAUDE_TAIL_BYTES = 64 * 1024;
 const MAX_TITLE_CHARS = 120;
 const DEFAULT_LIMIT = 120;
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const MAX_SWARM_MEMBERS_BYTES = 64 * 1024;
 const MAX_CHAT_REG_BYTES = 32 * 1024;
 const AGY_SETUP_CMD_RE = /^\/(?:thinking|model|effort)\b/i;
@@ -39,14 +41,14 @@ function readBytes(fd, offset, length) {
   return total === length ? buf : buf.subarray(0, total);
 }
 
-function readHeadAndTail(filePath, size, onHead = null) {
+function readHeadAndTail(filePath, size, onHead = null, tailBytes = TAIL_BYTES) {
   if (!size || size <= 0) {
     if (typeof onHead === "function") onHead([]);
     return { headLines: [], tailLines: [] };
   }
   const fd = fs.openSync(filePath, "r");
   try {
-    if (size <= HEAD_BYTES + TAIL_BYTES) {
+    if (size <= HEAD_BYTES + tailBytes) {
       const full = readBytes(fd, 0, size).toString("utf8");
       const headLines = full.split(/\r?\n/);
       if (typeof onHead === "function") onHead(headLines);
@@ -73,7 +75,7 @@ function readHeadAndTail(filePath, size, onHead = null) {
       return { headLines, tailLines: [] };
     }
 
-    const tailRaw = readBytes(fd, size - TAIL_BYTES, TAIL_BYTES).toString("utf8");
+    const tailRaw = readBytes(fd, size - tailBytes, tailBytes).toString("utf8");
     const firstNl = tailRaw.indexOf("\n");
     const tailText = firstNl >= 0 ? tailRaw.slice(firstNl + 1) : "";
     const tailLines = tailText ? tailText.split(/\r?\n/) : [];
@@ -246,6 +248,7 @@ function extractClaudePromptText(rec) {
 function parseClaude(candidate) {
   let cwd = null;
   let customTitle = "";
+  let aiTitle = "";
   let summary = "";
   let firstUser = "";
   let isSidechain = false;
@@ -261,6 +264,9 @@ function parseClaude(candidate) {
       if (rec.type === "custom-title" && typeof rec.customTitle === "string" && rec.customTitle.trim()) {
         customTitle = cleanTitle(rec.customTitle);
       }
+      if (rec.type === "ai-title" && typeof rec.aiTitle === "string" && rec.aiTitle.trim()) {
+        aiTitle = cleanTitle(rec.aiTitle);
+      }
       if (rec.type === "summary" && typeof rec.summary === "string" && rec.summary.trim()) {
         summary = cleanTitle(rec.summary);
       }
@@ -274,16 +280,19 @@ function parseClaude(candidate) {
   const { tailLines } = readHeadAndTail(candidate.filePath, candidate.size, (headLines) => {
     cwd = null;
     customTitle = "";
+    aiTitle = "";
     summary = "";
     firstUser = "";
     isSidechain = false;
     hasTeam = false;
     inspect(headLines, true);
     return !(customTitle || firstUser || summary);
-  });
+  }, CLAUDE_TAIL_BYTES);
   if (tailLines.length > 0) inspect(tailLines, false);
 
-  const title = customTitle || firstUser || summary;
+  // The same order as the Claude app: the person's own name, Claude's name, then the first message.
+  const name = customTitle || aiTitle;
+  const title = name || firstUser || summary;
   const isScratchTmp = candidate.isTmpProject || (cwd !== null && (cwd === "/private/tmp" || cwd.startsWith("/private/tmp/")));
   if (isScratchTmp && !title) return null;
 
@@ -291,6 +300,7 @@ function parseClaude(candidate) {
     provider: "claude",
     sessionId: candidate.sessionId,
     title,
+    ...(name ? { named: true } : {}),
     ...(firstUser && firstUser !== title ? { firstUser } : {}),
     ...(isSidechain ? { isSidechain: true } : {}),
     ...(hasTeam ? { hasTeam: true } : {}),
@@ -904,6 +914,10 @@ export function indexSessions(opts = {}) {
       if (stats) stats.cacheMisses = (stats.cacheMisses || 0) + 1;
       try {
         data = parseCandidate(candidate);
+        // A name that a long turn pushed out of reach is still the chat's name.
+        if (data?.provider === "claude" && !data.named && cached?.data?.named) {
+          data = { ...data, title: cached.data.title, named: true, firstUser: data.firstUser || data.title };
+        }
       } catch {
         if (Object.hasOwn(nextEntries, candidate.filePath)) {
           delete nextEntries[candidate.filePath];
@@ -949,6 +963,7 @@ export function indexSessions(opts = {}) {
       provider: data.provider,
       sessionId: data.sessionId,
       title: displayTitle,
+      ...(data.named ? { named: true } : {}),
       cwd: effectiveCwd,
       folderName: computeFolderName(effectiveCwd, normalizedDefaultFolder, normalizedHomeDir),
       cwdExists: checkCwdExists(effectiveCwd),
