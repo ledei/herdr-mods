@@ -774,6 +774,77 @@ test("pin questions: a question that goes while its answer is being typed gives 
   }
 });
 
+test("pin questions: words typed in the card are the card's, with the pin open on Questions too", () => {
+  const ask = (id) => q(id, { kind: "input", questions: undefined, title: `${id}?` });
+  const start = () => {
+    const port = ask("port");
+    const v = chat([port], { dialog: dlg(port) });
+    v.toComposer = 0;
+    v.dialog.focusComposer = () => v.toComposer++;
+    open(v);
+    return { v, port };
+  };
+  const out = ({ v, port }) => v.set([{ ...port, state: "open" }], { dialog: null }); // it timed out
+
+  const back = start();
+  back.v.dialog.field.type("half an ans");
+  back.v.dialog.field.blur(); // to another Herdr tab
+  back.v.focusInput();
+  assert.deepEqual([back.v.dialog.field.focused, back.v.composer.ta.focused], [true, false], "back on the tab: the answer goes on");
+
+  const same = start();
+  same.v.dialog.field.blur();
+  field(same.v, "port", "v").focus();
+  field(same.v, "port", "v").type("half an ans");
+  field(same.v, "port", "v").blur();
+  same.v.focusInput();
+  assert.equal(same.v.dialog.field.focused, true, "typed in the pin for this very question: the card's field says it too");
+
+  const gone = start();
+  gone.v.dialog.field.type("half");
+  out(gone);
+  assert.equal(gone.v.toComposer, 1, "it went: the keyboard is not left on a field that is not drawn");
+
+  // The poster's editor left open, or a half-written message: the keyboard was in the card all the same.
+  const editor = start();
+  editor.v.pinCard.tab = "poster";
+  editor.v.pinCard.edit(mkcx());
+  editor.v.dialog.field.blur();
+  editor.v.dialog.field.focus();
+  out(editor);
+  assert.equal(editor.v.toComposer, 1, "the poster's editor is open");
+
+  // Typing in the pin's field for that same question: the keyboard stays there.
+  const pinned = start();
+  pinned.v.dialog.field.blur();
+  field(pinned.v, "port", "v").focus();
+  field(pinned.v, "port", "v").type("half");
+  out(pinned);
+  assert.equal(pinned.v.toComposer, 0, "in the pin's field");
+
+  const draft = start();
+  draft.v.composer.set("half a mess");
+  draft.v.set([draft.port, ask("host")], { dialog: dlg(ask("host")) });
+  assert.deepEqual([draft.v.dialog.field.focused, draft.v.toComposer], [false, 1], "the next one, and a message half-written");
+});
+
+test("pin questions: an answer being changed in the pin keeps the keyboard", async () => {
+  const done = left("a", { kind: "input", questions: undefined, title: "a?", state: "answered", delivery: "delivered", answer: { value: "old" } });
+  const port = q("port", { kind: "input", questions: undefined, title: "port?" });
+  for (const [what, write, takes] of [
+    ["only pressed Change", () => {}, true],
+    ["typing there", (f) => { f.focus(); f.type("old and ne"); }, false],
+    ["typed, and away from the window", (f) => { f.focus(); f.type("old and ne"); f.blur(); }, false],
+  ]) {
+    const v = chat([left("b"), done]);
+    open(v);
+    await press(v, "pins-change-a");
+    write(field(v, "a", "v"));
+    v.set([left("b"), done, port], { dialog: dlg(port) });
+    assert.equal(v.dialog.field.focused, takes, what);
+  }
+});
+
 test("pin questions: the cross and Esc close the card there only, and never say no", async () => {
   const input = () => q("in", { kind: "input", questions: undefined });
   for (const [how, rec, close] of [
