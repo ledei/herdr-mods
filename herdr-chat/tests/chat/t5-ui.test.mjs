@@ -929,6 +929,32 @@ test("new-chat cantContinue allows idle, done, and error agent TUIs while still 
   assert.equal(cantContinue({ ...base, status: "idle", labels: { "herdr-chat.chat": "c-1" } })?.why, "already a chat");
 });
 
+test("the @ menu has the names that the left panel shows", () => {
+  const prevTerms = mockTerminals;
+  mockTerminals = [
+    { address: "t5", state: "live", agent: "claude-code", status: "idle", title: "yes do it" },
+    { address: "t2", state: "live", agent: "claude-code", status: "idle", name: "red" },
+    { address: "t3", state: "live", agent: "codex", status: "idle", name: "blue" },
+  ];
+  const names = (typed) => {
+    const v = makeView("agy");
+    v.req = async () => ({ files: [] });
+    v.composer.set(typed);
+    v.updateMenu(makeCx());
+    return v.composer.menu.items.filter((x) => x.kind === "hc").map((x) => `${x.address} ${x.name}`);
+  };
+  try {
+    sharedStore.set("sessions-sidebar.names", { t5: "Plan the move", t3: 7 });
+    assert.deepEqual(names("ask @"), ["t5 Plan the move", "t2 red", "t3 blue"], "a helper, or a broken value, keeps its own name");
+    assert.equal(names("ask @plan")[0], "t5 Plan the move", "and it is found by that name");
+    sharedStore.delete("sessions-sidebar.names");
+    assert.deepEqual(names("ask @"), ["t5 yes do it", "t2 red", "t3 blue"], "without the left panel: as before");
+  } finally {
+    sharedStore.delete("sessions-sidebar.names");
+    mockTerminals = prevTerms;
+  }
+});
+
 test("chat @ mention menu lists live hc terminals above workspace files and inserts clean address", async () => {
   const prevTerms = mockTerminals;
   mockTerminals = [

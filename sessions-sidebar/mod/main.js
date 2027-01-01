@@ -19,6 +19,7 @@ import {
   readTextFile,
   run,
   setAgentOrder,
+  setShared,
   settings,
   shared,
   spaces,
@@ -29,6 +30,7 @@ import {
 } from "herdr";
 import { devlog } from "./devlog.js";
 const log = devlog("sessions-sidebar");
+const SHARED_NAMES = "sessions-sidebar.names"; // {terminal address: the row's name}
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 import {
   buildCliArgv,
@@ -37,6 +39,7 @@ import {
   buildSidebarSections,
   formatAge,
   mergeLiveAndClosed,
+  namesToShare,
   normalizeLiveSessions,
   tildePath,
   urgency,
@@ -208,6 +211,7 @@ export default class SessionsSidebar extends View {
 
     this.hasChatMod = true;
     this.diskSessions = [];
+    this.diskLoaded = false;
     this.storeState = {
       version: 1,
       defaultFolder: defaultDocsDir(),
@@ -279,6 +283,7 @@ export default class SessionsSidebar extends View {
   close() {
     this.closed = true;
     log("close");
+    if (this.diskLoaded) setShared(SHARED_NAMES, null);
     void log.flush(true);
     try { this.folderWatch?.cancel(); } catch {}
     if (this.peekOverlay) {
@@ -365,6 +370,7 @@ export default class SessionsSidebar extends View {
       if (res.ok && res.data) {
         if (Array.isArray(res.data.sessions)) {
           this.diskSessions = res.data.sessions;
+          this.diskLoaded = true;
         }
         if (this.stateSeq === startStateSeq && res.data.state && typeof res.data.state === "object") {
           this.storeState = res.data.state;
@@ -1686,6 +1692,12 @@ export default class SessionsSidebar extends View {
       diskSessions: this.diskSessions,
       state: this.storeState,
     });
+
+    // The chat's @ menu shows these names too. Not before the saved names are read: they would change twice.
+    if (this.diskLoaded && !this.closed && !checking()) {
+      const names = namesToShare(merged.live, shared(SHARED_NAMES));
+      if (names) setShared(SHARED_NAMES, names);
+    }
 
     if (narrow) {
       return this.renderRail(c, merged.live);

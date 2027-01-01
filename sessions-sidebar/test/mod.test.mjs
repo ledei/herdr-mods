@@ -12,6 +12,7 @@ import {
   formatAge,
   matchesSearch,
   mergeLiveAndClosed,
+  namesToShare,
   normalizeLiveSessions,
   shortFolderLabel,
 } from "../mod/lib/model.js";
@@ -849,6 +850,7 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
         export const readTextFile = async () => null;
         export const run = (...a) => globalThis.__sidebarHooks.run(...a);
         export const setAgentOrder = () => {};
+        export const setShared = () => null;
         export const settings = () => ({});
         export const shared = () => ({});
         export const spaces = () => [];
@@ -1110,5 +1112,19 @@ describe("a live Claude chat has the name Claude gave it", () => {
     const tab = { name: "1", named: false };
     assert.equal(merged({ tab, named: false }), "i think we should wait with the other one");
     assert.equal(merged({ tab, provider: "codex", named: false }), "i think we should wait with the other one");
+  });
+});
+
+describe("the names other mods can show", () => {
+  const live = [{ address: "t1", title: "Plan the move" }, { address: "t2", title: "Fix it" }, { title: "no terminal" }];
+
+  it("gives each live row's terminal its name, and nothing when that is what they already have", () => {
+    const names = { t1: "Plan the move", t2: "Fix it" };
+    assert.deepEqual(namesToShare(live, null), names);
+    assert.equal(namesToShare(live, { t2: "Fix it", t1: "Plan the move" }), null, "a write redraws every mod");
+    assert.deepEqual(namesToShare(live, { ...names, t1: "yes do it" }), names);
+    assert.deepEqual(namesToShare(live, { ...names, t9: "gone" }), names);
+    assert.equal(namesToShare([], null), null);
+    assert.deepEqual(namesToShare([], names), {});
   });
 });

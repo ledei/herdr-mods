@@ -162,7 +162,8 @@ const sidebarLabel = (t) => {
   const tabId = t.labels?.["herdr.tab"];
   const space = sp.find((x) => x.tabs.some((y) => y.id === tabId));
   const tab = space?.tabs.find((y) => y.id === tabId);
-  return { name: t.name || tab?.name || "", where: [space?.name || String(t.labels?.where ?? "").split(" / ")[0], t.name && tab?.name && tab.name !== t.name ? tab.name : null].filter(Boolean).join(" · ") };
+  const shown = shared("sessions-sidebar.names")?.[t.address]; // what the left panel's row says, when it is there
+  return { name: (typeof shown === "string" && shown) || t.name || tab?.name || "", where: [space?.name || String(t.labels?.where ?? "").split(" / ")[0], t.name && tab?.name && tab.name !== t.name ? tab.name : null].filter(Boolean).join(" · ") };
 };
 
 export default class HerdrChat extends View {

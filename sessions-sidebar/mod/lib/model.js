@@ -518,6 +518,15 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
   return { live: mergedLive, closed };
 }
 
+/** The live rows' names by terminal address, for the chat's @ menu. Null when `current` already says the same: a shared write redraws every mod. */
+export function namesToShare(live, current) {
+  const names = Object.fromEntries(live.filter((s) => s.address).map((s) => [s.address, s.title]));
+  const old = current && typeof current === "object" ? current : {};
+  const keys = Object.keys(names);
+  const same = keys.length === Object.keys(old).length && keys.every((k) => old[k] === names[k]);
+  return same ? null : names;
+}
+
 export function matchesSearch(session, query) {
   const trimmed = String(query ?? "").trim().toLowerCase();
   if (!trimmed) return true;
